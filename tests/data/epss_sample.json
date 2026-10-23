@@ -1,0 +1,9 @@
+{"status": "OK", "status-code": 200, "version": "1.0", "total": 6, "data": [
+  {"cve": "CVE-2021-3156", "epss": "0.940110000", "percentile": "0.999", "date": "2026-10-22"},
+  {"cve": "CVE-2021-4034", "epss": "0.880000000", "percentile": "0.998", "date": "2026-10-22"},
+  {"cve": "CVE-2024-1086", "epss": "0.012000000", "percentile": "0.85", "date": "2026-10-22"},
+  {"cve": "CVE-2023-38408", "epss": "0.450000000", "percentile": "0.97", "date": "2026-10-22"},
+  {"cve": "CVE-2099-0001", "epss": "7.5", "percentile": "1", "date": "2026-10-22"},
+  {"cve": "<script>", "epss": "0.5", "percentile": "0.5", "date": "2026-10-22"},
+  {"cve": "CVE-2025-68613", "epss": "not-a-number"}
+]}

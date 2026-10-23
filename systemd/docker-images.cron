@@ -1,0 +1,5 @@
+# Root crontab entry (install with: sudo crontab -e). Not installed by vuln-watcher.
+# One-time setup first:  sudo install -d -o root -g root -m 755 /var/lib/vuln-watcher
+# Writes running container image names hourly. Root writes into its own directory, never
+# into /home/forge, so a symlink planted by a less-privileged user can't redirect the write.
+5 * * * * /usr/bin/docker ps --format '{{.Image}}' > /var/lib/vuln-watcher/docker-images.txt.tmp && chmod 644 /var/lib/vuln-watcher/docker-images.txt.tmp && mv -f /var/lib/vuln-watcher/docker-images.txt.tmp /var/lib/vuln-watcher/docker-images.txt
