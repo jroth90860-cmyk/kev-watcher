@@ -1,0 +1,10 @@
+[Unit]
+Description=Run vuln-watcher daily at 8:15 AM Pacific
+
+[Timer]
+OnCalendar=*-*-* 08:15:00 America/Los_Angeles
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

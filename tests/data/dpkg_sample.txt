@@ -1,0 +1,10 @@
+bash 5.2.21-2ubuntu4
+libc6 2.39-0ubuntu8.9
+linux-image-6.8.0-146-generic 6.8.0-146.146
+linux-image-6.8.0-147-generic 6.8.0-147.147
+linux-image-virtual 6.8.0-147.147
+openssh-client 1:9.6p1-3ubuntu13.20
+openssh-server 1:9.6p1-3ubuntu13.20
+polkitd 124-2ubuntu1.24.04.4
+sudo 1.9.15p5-3ubuntu5.24.04.4
+vim 2:9.1.0016-1ubuntu7.20

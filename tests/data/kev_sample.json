@@ -1,0 +1,17 @@
+{
+  "title": "CISA Catalog of Known Exploited Vulnerabilities (test sample)",
+  "catalogVersion": "2026.10.21",
+  "count": 9,
+  "vulnerabilities": [
+    {"cveID": "CVE-2024-1086", "vendorProject": "Linux", "product": "Kernel", "vulnerabilityName": "Linux Kernel Use-After-Free Vulnerability", "dateAdded": "2024-05-30", "dueDate": "2024-06-20", "knownRansomwareCampaignUse": "Known"},
+    {"cveID": "CVE-2023-0266", "vendorProject": "Android", "product": "Kernel", "vulnerabilityName": "Android Kernel Use-After-Free", "dateAdded": "2023-03-30", "dueDate": "2023-04-20", "knownRansomwareCampaignUse": "Unknown"},
+    {"cveID": "CVE-2021-3156", "vendorProject": "Sudo", "product": "Sudo", "vulnerabilityName": "Sudo Heap-Based Buffer Overflow", "dateAdded": "2022-04-06", "dueDate": "2022-04-27", "knownRansomwareCampaignUse": "Unknown"},
+    {"cveID": "CVE-2021-4034", "vendorProject": "Red Hat", "product": "Polkit", "vulnerabilityName": "Red Hat Polkit Out-of-Bounds Read and Write", "dateAdded": "2022-06-27", "dueDate": "2022-07-18", "knownRansomwareCampaignUse": "Unknown"},
+    {"cveID": "CVE-2023-38408", "vendorProject": "OpenSSH", "product": "OpenSSH", "vulnerabilityName": "OpenSSH ssh-agent RCE", "dateAdded": "2025-01-01", "dueDate": "2025-01-22", "knownRansomwareCampaignUse": "Unknown"},
+    {"cveID": "CVE-2025-68613", "vendorProject": "n8n", "product": "n8n", "vulnerabilityName": "n8n Expression Injection", "dateAdded": "2026-03-11", "dueDate": "2026-03-25", "knownRansomwareCampaignUse": "Unknown"},
+    {"cveID": "CVE-2020-1472", "vendorProject": "Microsoft", "product": "Netlogon", "vulnerabilityName": "Microsoft Netlogon Privilege Escalation", "dateAdded": "2021-11-03", "dueDate": "2020-09-21", "knownRansomwareCampaignUse": "Known"},
+    {"cveID": "CVE-2099-0001", "vendorProject": "<b>Evil</b> & Co", "product": "Sudo", "vulnerabilityName": "<script>alert(1)</script>; rm -rf / $(id)", "dateAdded": "2026-10-01", "dueDate": "2026-10-22\n<i>x</i>", "knownRansomwareCampaignUse": "Unknown"},
+    {"cveID": "not-a-cve; rm -rf /", "vendorProject": "Sudo", "product": "Sudo", "vulnerabilityName": "bad id", "dateAdded": "2026-10-01", "dueDate": "2026-10-22", "knownRansomwareCampaignUse": "Unknown"},
+    "garbage-entry"
+  ]
+}

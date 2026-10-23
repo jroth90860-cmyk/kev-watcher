@@ -1,0 +1,11 @@
+[Unit]
+Description=vuln-watcher daily vulnerability summary
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/kev-watcher
+ExecStart=/usr/bin/python3 %h/projects/kev-watcher/vuln_watcher.py
+NoNewPrivileges=yes
+UMask=0077

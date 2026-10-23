@@ -1,0 +1,6 @@
+n8nio/n8n:1.80.0
+ghcr.io/open-webui/open-webui:main
+pihole/pihole:latest
+ollama/ollama
+n8nio/n8n:1.80.0
+registry.local:5000/team/app:2.1@sha256:abcdef

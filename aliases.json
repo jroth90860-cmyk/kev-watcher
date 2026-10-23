@@ -1,0 +1,72 @@
+{
+  "_comment": "Map a KEV product (or vendor + product) to Debian/Ubuntu package names. Keys are normalized (case, spaces and punctuation ignored). Values may use shell globs like linux-image-*. Exact name matches (e.g. product 'Sudo' -> package 'sudo') work without an entry here.",
+  "OpenSSH": [
+    "openssh-server",
+    "openssh-client"
+  ],
+  "Linux Kernel": [
+    "linux-image-*"
+  ],
+  "Red Hat Polkit": [
+    "polkitd",
+    "policykit-1",
+    "pkexec"
+  ],
+  "GNU Bourne-Again Shell (Bash)": [
+    "bash"
+  ],
+  "GNU Bash": [
+    "bash"
+  ],
+  "GNU C Library": [
+    "libc6",
+    "libc-bin"
+  ],
+  "glibc": [
+    "libc6",
+    "libc-bin"
+  ],
+  "OpenSSL": [
+    "openssl",
+    "libssl3*"
+  ],
+  "Apache HTTP Server": [
+    "apache2",
+    "apache2-bin"
+  ],
+  "Apache Tomcat": [
+    "tomcat*"
+  ],
+  "Apache Log4j2": [
+    "liblog4j2-java"
+  ],
+  "Exim": [
+    "exim4*"
+  ],
+  "Exim Internet Mailer": [
+    "exim4*"
+  ],
+  "PHP": [
+    "php*-fpm",
+    "php*-cli",
+    "libapache2-mod-php*"
+  ],
+  "Samba": [
+    "samba"
+  ],
+  "Debian-specific Redis Servers": [
+    "redis-server",
+    "redis"
+  ],
+  "XZ Utils": [
+    "xz-utils",
+    "liblzma5"
+  ],
+  "curl": [
+    "curl",
+    "libcurl*"
+  ],
+  "Exim Mail Transfer Agent (MTA)": [
+    "exim4*"
+  ]
+}
