@@ -1,0 +1,199 @@
+<oval_definitions xmlns="http://oval.mitre.org/XMLSchema/oval-definitions-5" xmlns:ind-def="http://oval.mitre.org/XMLSchema/oval-definitions-5#independent" xmlns:oval="http://oval.mitre.org/XMLSchema/oval-common-5" xmlns:unix-def="http://oval.mitre.org/XMLSchema/oval-definitions-5#unix" xmlns:linux-def="http://oval.mitre.org/XMLSchema/oval-definitions-5#linux">
+  <generator>
+    <oval:product_name>Canonical OVAL Generator</oval:product_name>
+    <oval:timestamp>2026-09-15T11:09:56</oval:timestamp>
+  </generator>
+  <definitions>
+    <definition id="oval:com.ubuntu.noble:def:100" class="inventory" version="1">
+      <metadata><title>Check that Ubuntu 24.04 LTS (noble) is installed.</title></metadata>
+      <criteria><criterion test_ref="oval:com.ubuntu.noble:tst:100" comment="noble" /></criteria>
+    </definition>
+    <!-- polkit: fixed in .5, installed .4 -> affected -->
+    <definition id="oval:com.ubuntu.noble:def:1" class="vulnerability" version="1">
+      <metadata><reference source="CVE" ref_id="CVE-2021-4034" /></metadata>
+      <criteria>
+        <extend_definition applicability_check="true" definition_ref="oval:com.ubuntu.noble:def:100" />
+        <criterion test_ref="oval:com.ubuntu.noble:tst:1" comment="policykit-1 fixed" />
+      </criteria>
+    </definition>
+    <!-- openssh: fixed in 13.5, installed 13.20 -> not affected (numeric, not string, compare) -->
+    <definition id="oval:com.ubuntu.noble:def:2" class="vulnerability" version="1">
+      <metadata><reference source="CVE" ref_id="CVE-2023-38408" /></metadata>
+      <criteria>
+        <extend_definition applicability_check="true" definition_ref="oval:com.ubuntu.noble:def:100" />
+        <criterion test_ref="oval:com.ubuntu.noble:tst:2" comment="openssh fixed" />
+      </criteria>
+    </definition>
+    <!-- kernel: generic running, fixed in 6.8.0-150 -> affected; aws branch not running -->
+    <definition id="oval:com.ubuntu.noble:def:3" class="vulnerability" version="1">
+      <metadata><reference source="CVE" ref_id="CVE-2024-1086" /></metadata>
+      <criteria>
+        <extend_definition applicability_check="true" definition_ref="oval:com.ubuntu.noble:def:100" />
+        <criteria operator="OR">
+          <criteria operator="AND">
+            <criterion test_ref="oval:com.ubuntu.noble:tst:10" comment="Is kernel 'linux' running?" />
+            <criterion test_ref="oval:com.ubuntu.noble:tst:11" comment="fixed in 6.8.0-150" />
+          </criteria>
+          <criteria operator="AND">
+            <criterion test_ref="oval:com.ubuntu.noble:tst:20" comment="Is kernel 'linux-aws' running?" />
+            <criterion test_ref="oval:com.ubuntu.noble:tst:21" comment="fixed in 6.8.0-1000" />
+          </criteria>
+        </criteria>
+      </criteria>
+    </definition>
+    <!-- kernel: generic fixed in 6.8.0-117 -> not affected on 6.8.0-147.
+         linux-riscv reports the same release string; only machine_class tells them apart. -->
+    <definition id="oval:com.ubuntu.noble:def:4" class="vulnerability" version="1">
+      <metadata><reference source="CVE" ref_id="CVE-2099-1004" /></metadata>
+      <criteria>
+        <extend_definition applicability_check="true" definition_ref="oval:com.ubuntu.noble:def:100" />
+        <criteria operator="OR">
+          <criteria operator="AND">
+            <criterion test_ref="oval:com.ubuntu.noble:tst:10" comment="Is kernel 'linux' running?" />
+            <criterion test_ref="oval:com.ubuntu.noble:tst:12" comment="fixed in 6.8.0-117" />
+          </criteria>
+          <criteria operator="AND">
+            <criterion test_ref="oval:com.ubuntu.noble:tst:30" comment="Is kernel 'linux-riscv' running?" />
+            <criterion test_ref="oval:com.ubuntu.noble:tst:31" comment="fixed in 6.8.0-9999" />
+          </criteria>
+        </criteria>
+      </criteria>
+    </definition>
+    <!-- kernel: generic flavour listed with no fix -> affected, no fix yet -->
+    <definition id="oval:com.ubuntu.noble:def:5" class="vulnerability" version="1">
+      <metadata><reference source="CVE" ref_id="CVE-2099-1005" /></metadata>
+      <criteria>
+        <extend_definition applicability_check="true" definition_ref="oval:com.ubuntu.noble:def:100" />
+        <criteria operator="OR">
+          <criterion test_ref="oval:com.ubuntu.noble:tst:10" comment="Is kernel 'linux' running?" />
+          <criterion test_ref="oval:com.ubuntu.noble:tst:20" comment="Is kernel 'linux-aws' running?" />
+        </criteria>
+      </criteria>
+    </definition>
+    <!-- bash: listed with no fix (no state) -> affected, no fix yet -->
+    <definition id="oval:com.ubuntu.noble:def:6" class="vulnerability" version="1">
+      <metadata><reference source="CVE" ref_id="CVE-2099-1006" /></metadata>
+      <criteria>
+        <extend_definition applicability_check="true" definition_ref="oval:com.ubuntu.noble:def:100" />
+        <criterion test_ref="oval:com.ubuntu.noble:tst:3" comment="bash might be affected" />
+      </criteria>
+    </definition>
+    <!-- a test kind we do not implement -> unverified -->
+    <definition id="oval:com.ubuntu.noble:def:7" class="vulnerability" version="1">
+      <metadata><reference source="CVE" ref_id="CVE-2099-1007" /></metadata>
+      <criteria>
+        <criterion test_ref="oval:com.ubuntu.noble:tst:99" comment="unknown" />
+      </criteria>
+    </definition>
+  </definitions>
+  <tests>
+    <linux-def:dpkginfo_test id="oval:com.ubuntu.noble:tst:1" check="at least one" check_existence="at_least_one_exists">
+      <linux-def:object object_ref="oval:com.ubuntu.noble:obj:1" />
+      <linux-def:state state_ref="oval:com.ubuntu.noble:ste:1" />
+    </linux-def:dpkginfo_test>
+    <linux-def:dpkginfo_test id="oval:com.ubuntu.noble:tst:2" check="at least one" check_existence="at_least_one_exists">
+      <linux-def:object object_ref="oval:com.ubuntu.noble:obj:2" />
+      <linux-def:state state_ref="oval:com.ubuntu.noble:ste:2" />
+    </linux-def:dpkginfo_test>
+    <linux-def:dpkginfo_test id="oval:com.ubuntu.noble:tst:3" check="at least one" check_existence="at_least_one_exists">
+      <linux-def:object object_ref="oval:com.ubuntu.noble:obj:3" />
+    </linux-def:dpkginfo_test>
+    <unix-def:uname_test id="oval:com.ubuntu.noble:tst:10" check="at least one" check_existence="at_least_one_exists">
+      <unix-def:object object_ref="oval:com.ubuntu.noble:obj:200" />
+      <unix-def:state state_ref="oval:com.ubuntu.noble:ste:10" />
+    </unix-def:uname_test>
+    <ind-def:variable_test id="oval:com.ubuntu.noble:tst:11" check="all" check_existence="all_exist">
+      <ind-def:object object_ref="oval:com.ubuntu.noble:obj:210" />
+      <ind-def:state state_ref="oval:com.ubuntu.noble:ste:11" />
+    </ind-def:variable_test>
+    <ind-def:variable_test id="oval:com.ubuntu.noble:tst:12" check="all" check_existence="all_exist">
+      <ind-def:object object_ref="oval:com.ubuntu.noble:obj:210" />
+      <ind-def:state state_ref="oval:com.ubuntu.noble:ste:12" />
+    </ind-def:variable_test>
+    <unix-def:uname_test id="oval:com.ubuntu.noble:tst:20" check="at least one" check_existence="at_least_one_exists">
+      <unix-def:object object_ref="oval:com.ubuntu.noble:obj:200" />
+      <unix-def:state state_ref="oval:com.ubuntu.noble:ste:20" />
+    </unix-def:uname_test>
+    <ind-def:variable_test id="oval:com.ubuntu.noble:tst:21" check="all" check_existence="all_exist">
+      <ind-def:object object_ref="oval:com.ubuntu.noble:obj:210" />
+      <ind-def:state state_ref="oval:com.ubuntu.noble:ste:21" />
+    </ind-def:variable_test>
+    <unix-def:uname_test id="oval:com.ubuntu.noble:tst:30" check="at least one" check_existence="at_least_one_exists">
+      <unix-def:object object_ref="oval:com.ubuntu.noble:obj:200" />
+      <unix-def:state state_ref="oval:com.ubuntu.noble:ste:30" />
+    </unix-def:uname_test>
+    <ind-def:variable_test id="oval:com.ubuntu.noble:tst:31" check="all" check_existence="all_exist">
+      <ind-def:object object_ref="oval:com.ubuntu.noble:obj:210" />
+      <ind-def:state state_ref="oval:com.ubuntu.noble:ste:31" />
+    </ind-def:variable_test>
+    <linux-def:rpminfo_test id="oval:com.ubuntu.noble:tst:99" check="at least one" check_existence="at_least_one_exists">
+      <linux-def:object object_ref="oval:com.ubuntu.noble:obj:1" />
+    </linux-def:rpminfo_test>
+  </tests>
+  <objects>
+    <linux-def:dpkginfo_object id="oval:com.ubuntu.noble:obj:1">
+      <linux-def:name var_ref="oval:com.ubuntu.noble:var:1" var_check="at least one" />
+    </linux-def:dpkginfo_object>
+    <linux-def:dpkginfo_object id="oval:com.ubuntu.noble:obj:2">
+      <linux-def:name var_ref="oval:com.ubuntu.noble:var:2" var_check="at least one" />
+    </linux-def:dpkginfo_object>
+    <linux-def:dpkginfo_object id="oval:com.ubuntu.noble:obj:3">
+      <linux-def:name var_ref="oval:com.ubuntu.noble:var:3" var_check="at least one" />
+    </linux-def:dpkginfo_object>
+    <unix-def:uname_object id="oval:com.ubuntu.noble:obj:200" />
+    <ind-def:variable_object id="oval:com.ubuntu.noble:obj:210">
+      <ind-def:var_ref>oval:com.ubuntu.noble:var:200</ind-def:var_ref>
+    </ind-def:variable_object>
+  </objects>
+  <states>
+    <linux-def:dpkginfo_state id="oval:com.ubuntu.noble:ste:1">
+      <linux-def:evr datatype="debian_evr_string" operation="less than">124-2ubuntu1.24.04.5</linux-def:evr>
+    </linux-def:dpkginfo_state>
+    <linux-def:dpkginfo_state id="oval:com.ubuntu.noble:ste:2">
+      <linux-def:evr datatype="debian_evr_string" operation="less than">1:9.6p1-3ubuntu13.5</linux-def:evr>
+    </linux-def:dpkginfo_state>
+    <unix-def:uname_state id="oval:com.ubuntu.noble:ste:10">
+      <unix-def:os_release operation="pattern match">6\.8\.0\-\d+(\-generic|\-generic\-64k)</unix-def:os_release>
+    </unix-def:uname_state>
+    <ind-def:variable_state id="oval:com.ubuntu.noble:ste:11">
+      <ind-def:value datatype="debian_evr_string" operation="less than">0:6.8.0-150</ind-def:value>
+    </ind-def:variable_state>
+    <ind-def:variable_state id="oval:com.ubuntu.noble:ste:12">
+      <ind-def:value datatype="debian_evr_string" operation="less than">0:6.8.0-117</ind-def:value>
+    </ind-def:variable_state>
+    <unix-def:uname_state id="oval:com.ubuntu.noble:ste:20">
+      <unix-def:os_release operation="pattern match">6\.8\.0\-\d+\-aws</unix-def:os_release>
+    </unix-def:uname_state>
+    <ind-def:variable_state id="oval:com.ubuntu.noble:ste:21">
+      <ind-def:value datatype="debian_evr_string" operation="less than">0:6.8.0-1000</ind-def:value>
+    </ind-def:variable_state>
+    <unix-def:uname_state id="oval:com.ubuntu.noble:ste:30">
+      <unix-def:machine_class>riscv64</unix-def:machine_class>
+      <unix-def:os_release operation="pattern match">6\.8\.0\-\d+(\-generic)</unix-def:os_release>
+    </unix-def:uname_state>
+    <ind-def:variable_state id="oval:com.ubuntu.noble:ste:31">
+      <ind-def:value datatype="debian_evr_string" operation="less than">0:6.8.0-9999</ind-def:value>
+    </ind-def:variable_state>
+  </states>
+  <variables>
+    <constant_variable id="oval:com.ubuntu.noble:var:1" datatype="string">
+      <value>pkexec</value>
+      <value>polkitd</value>
+    </constant_variable>
+    <constant_variable id="oval:com.ubuntu.noble:var:2" datatype="string">
+      <value>openssh-client</value>
+      <value>openssh-server</value>
+    </constant_variable>
+    <constant_variable id="oval:com.ubuntu.noble:var:3" datatype="string">
+      <value>bash</value>
+    </constant_variable>
+    <local_variable id="oval:com.ubuntu.noble:var:200" datatype="debian_evr_string">
+      <concat>
+        <literal_component>0:</literal_component>
+        <regex_capture pattern="^([\d|\.]+-\d+)[-|\w]+$">
+          <object_component object_ref="oval:com.ubuntu.noble:obj:200" item_field="os_release" />
+        </regex_capture>
+      </concat>
+    </local_variable>
+  </variables>
+</oval_definitions>

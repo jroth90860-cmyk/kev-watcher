@@ -9,19 +9,25 @@ host. If there is nothing new (and no feed errors), it sends nothing.
    catalog and matches `vendorProject` / `product` to installed software (`match_kev()` in
    `vuln_watcher.py`), using normalized case-insensitive comparison plus `aliases.json`.
    Installed software is:
-   - `dpkg-query -W` (all Debian packages)
+   - `dpkg-query -W`, installed packages only (removed packages with leftover config, `rc`,
+     are skipped)
    - running Docker images, read from a file written by a root cron job (see below). The
      `forge` user has no Docker access, on purpose.
-2. **Pending Ubuntu security updates.** `apt list --upgradable`, keeping only packages offered
+2. **Ubuntu OVAL check of every KEV match.** A name match only means "software with this name
+   is installed". Each match is then checked against Canonical's CVE OVAL for this release
+   (`https://security-metadata.canonical.com/oval/com.ubuntu.<codename>.cve.oval.xml.bz2`,
+   codename from `/etc/os-release`). See [Ubuntu OVAL check](#ubuntu-oval-check).
+3. **Pending Ubuntu security updates.** `apt list --upgradable`, keeping only packages offered
    by a `-security` pocket (e.g. `noble-security`). It never runs `apt update` or anything as
    root, so it reads the existing cache. The cache age is shown in every message.
-3. **EPSS.** For every CVE about to be shown, fetches the [FIRST EPSS](https://www.first.org/epss/)
+4. **EPSS.** For every CVE about to be shown, fetches the [FIRST EPSS](https://www.first.org/epss/)
    score (batches of 50) and sorts items by KEV-linked first, then EPSS descending.
 
 Message sections:
 
-- **Actively exploited (KEV)**: CVE, product, matched package + installed version, EPSS,
-  KEV due date, ransomware flag, `⬆ update pending` if the package has a new security update.
+- **Actively exploited (KEV)**: CVE, product, affected package + installed version, EPSS,
+  Ubuntu status (`fixed in <version>`, `no Ubuntu fix yet`, or `unverified: <reason>`), KEV due
+  date, ransomware flag, `⬆ update pending` if the package has a new security update.
 - **Security updates pending**: package, installed → candidate version, and any KEV CVEs that
   matched that package with their EPSS score.
 
@@ -39,7 +45,34 @@ python3 vuln_watcher.py --dry-run
 python3 vuln_watcher.py --baseline   # optional: mark current KEV matches as already seen
 ```
 
-Only dependency outside the standard library: `requests` (already installed system-wide).
+Dependencies outside the standard library: `requests` and `defusedxml`, both from Ubuntu's
+archive (`python3-requests`, `python3-defusedxml`). The service runs `/usr/bin/python3`.
+
+## Ubuntu OVAL check
+
+Canonical's CVE OVAL lists, per Ubuntu release, every CVE that affects or affected a package,
+with the binary package names and the fixed version. The tool evaluates Ubuntu's own rules for
+each KEV-matched CVE against this host:
+
+| Ubuntu says | Result |
+|---|---|
+| fixed in version X, installed version < X | **alert**, "fixed in X" |
+| fixed in version X, installed version ≥ X | dropped |
+| "might be affected and may need fixing" (no fix yet) and package installed | **alert**, "no Ubuntu fix yet" |
+| kernel rule (`'linux' kernel … fixed in X`) | evaluated against the **running** kernel (`uname -r`, `uname -m`), as OVAL defines it. Installed but not booted kernels are ignored. |
+| CVE not in the file | dropped: Canonical omits CVEs that never affected the release (e.g. Heartbleed on noble), **unless** KEV added the CVE after the OVAL file was generated, then **alert** as "unverified: not in Ubuntu data yet" |
+| a rule construct the tool doesn't implement | **alert** as "unverified: Ubuntu rule not understood" (never silently dropped) |
+| Docker image matches | **alert** as "unverified: container image" (Ubuntu data doesn't cover them) |
+
+If the OVAL file can't be fetched or parsed, the message carries a warning, **no** KEV items are
+sent that day, and none are marked seen, so the next run checks them properly.
+
+Version comparison is a pure-Python port of dpkg's algorithm (`compare_versions()`), so no
+downloaded string is ever passed to a command. Tests check it against `dpkg --compare-versions`.
+
+The file is ~11 MB compressed, ~240 MB of XML. It is stream-decompressed and stream-parsed
+(never written to disk); a run takes about 15 s and ~80 MB of RAM. Decompressed size is capped
+at 1 GB.
 
 | Flag | Fetches | Sends / forwards | Writes `state.json` |
 |---|---|---|---|
@@ -90,9 +123,12 @@ POSTed as JSON before the Telegram message is sent:
 {"source": "vuln-watcher", "host": "srv1692705", "date": "2026-10-23",
  "kev_matches": [{"cve": "CVE-…", "vendor": "…", "product": "…", "vulnerability_name": "…",
    "date_added": "…", "due_date": "…", "known_ransomware": "…", "epss": 0.94,
-   "packages": [{"name": "sudo", "version": "…", "source": "dpkg"}],
-   "match_type": "possible (name-based)"}]}
+   "packages": [{"name": "sudo", "version": "…", "source": "dpkg",
+                 "ubuntu_status": "affected", "fixed_version": "…"}],
+   "match_type": "ubuntu-oval"}]}
 ```
+
+`match_type` is `"unverified (name-based)"` if any package in the item could not be confirmed.
 
 The URL must be `http://127.0.0.1[:port]/…` or `http://10.0.0.N[:port]/…` with N 1–254.
 Hostnames, credentials (`user@`), other IP spellings (`0x7f000001`, `2130706433`), IPv6, and
@@ -102,11 +138,14 @@ If Telegram then fails, nothing is marked seen, so the next run forwards the sam
 
 ## Limits: read these
 
-- **KEV matches are "possible matches", not confirmed vulnerabilities.** KEV has no package
-  names or affected-version data that maps to Ubuntu builds. A match means "you have software
-  with this name", not "your version is vulnerable". Ubuntu backports fixes without changing the
-  upstream version. For example, Heartbleed (CVE-2014-0160) matches OpenSSL 3.0.13, which was
-  never affected. Check the [Ubuntu CVE tracker](https://ubuntu.com/security/cves).
+- **Name matching is still the first step.** KEV has no Ubuntu package names, so a CVE is only
+  checked against OVAL if its product name matched an installed package (or `aliases.json`). A
+  KEV CVE that affects an installed package under a different name is missed.
+- **OVAL is only as fresh as Canonical's last build** (shown in the logs). A KEV CVE newer than
+  the file is sent as "unverified", once.
+- **"No Ubuntu fix yet" includes needs-triage.** Canonical's OVAL folds needed, needs-triage,
+  deferred and similar statuses into one "might be affected" state, so some of those alerts will
+  turn out not to apply. Check the [Ubuntu CVE tracker](https://ubuntu.com/security/cves).
 - **Security updates have no CVE IDs.** `apt list` does not say which CVEs an update fixes, so
   an update only gets a CVE and EPSS score if a KEV entry matched the same package. Updates with
   no KEV link are listed by name and sorted alphabetically after the KEV-linked ones.
@@ -116,9 +155,8 @@ If Telegram then fails, nothing is marked seen, so the next run forwards the sam
   automatically, so the section is often empty.
 - **False negatives.** Software not installed through dpkg or a running container (pip, npm,
   manual binaries, stopped containers) is invisible. If an alias is missing, a real match is missed.
-- **False positives.** Name collisions (two different products with the same name) and broad
-  globs (`linux-image-*` matches every installed kernel, not only the running one). The message
-  shows the running kernel's image first.
+- **False positives** from name collisions or broad globs (`linux-image-*`) are removed by the
+  OVAL check, except for Docker images, which are sent as unverified.
 - **EPSS is a probability of exploitation in the next 30 days**, not a severity score. It is
   "n/a" if FIRST has no score or the API is down (the message says which).
 
@@ -142,10 +180,17 @@ timer will not fire.
 
 ## Security notes
 
-- All feed text (KEV, EPSS, Docker file, apt output) is treated as untrusted: control characters
-  are stripped, lengths are capped, everything is HTML-escaped for Telegram, CVE IDs are
-  regex-validated before going into the EPSS URL, and none of it is passed to a shell. The only
-  subprocesses are fixed argv lists (`dpkg-query`, `apt list`) with a minimal environment.
+- All downloads (KEV, EPSS, OVAL) are `https://` only, with certificate verification on and
+  redirects refused, so a redirect can't downgrade to plain http. Telegram is the same.
+- OVAL XML is parsed with `defusedxml` (DTDs, entity expansion and external references are
+  refused), version strings from it must match a strict Debian version pattern, and the
+  decompressed size is capped.
+- All feed text (KEV, EPSS, OVAL, Docker file, apt output) is treated as untrusted: control
+  characters are stripped, lengths are capped, everything is HTML-escaped for Telegram, and CVE
+  IDs are regex-validated before going into the EPSS URL.
+- The script never runs commands or installs anything based on downloaded data. The only
+  subprocesses are two fixed argv lists (`dpkg-query`, `apt list --upgradable`) with no shell and
+  a minimal environment; a test enforces this. Downloaded data is only parsed and compared.
 - The bot token is only used in the Telegram request URL. Send errors are reduced to the
   exception type or HTTP status, so the URL (and the token) never reaches the logs.
 - `state.json` is written atomically with mode 600.

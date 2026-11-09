@@ -264,7 +264,7 @@ class MessageTests(unittest.TestCase):
     def test_sections_and_fields(self):
         msg = self.msg(notes=["apt cache age: 3h"])
         self.assertIn("apt cache age: 3h", msg)
-        self.assertIn("<b>Actively exploited (KEV) — 6 new possible</b>", msg)
+        self.assertIn("<b>Actively exploited (KEV) — 6 new</b>", msg)
         self.assertIn("<b>Security updates pending — 3 new, 3 total</b>", msg)
         self.assertIn("<b>CVE-2021-3156</b> Sudo\n  sudo 1.9.15p5-3ubuntu5.24.04.4\n"
                       "  EPSS 94.0% · due 2022-04-27 · ⬆ update pending", msg)
@@ -380,6 +380,223 @@ class SafetyTests(unittest.TestCase):
         with mock.patch.object(vw.requests, "get", side_effect=vw.requests.Timeout()):
             with self.assertRaisesRegex(vw.FeedError, "timed out"):
                 vw.fetch_json("https://example.invalid")
+
+    def test_fetch_refuses_plain_http_without_network(self):
+        with mock.patch.object(vw.requests, "get") as get:
+            with self.assertRaisesRegex(vw.FeedError, "non-HTTPS"):
+                vw.fetch_bytes("http://example.invalid/feed.json")
+        get.assert_not_called()
+
+    def test_fetch_verifies_certs_and_refuses_redirects(self):
+        resp = mock.Mock(is_redirect=True, status_code=302)
+        with mock.patch.object(vw.requests, "get", return_value=resp) as get:
+            with self.assertRaisesRegex(vw.FeedError, "redirect"):
+                vw.fetch_bytes("https://example.invalid/feed.json")
+        kwargs = get.call_args.kwargs
+        self.assertIs(kwargs["verify"], True)
+        self.assertIs(kwargs["allow_redirects"], False)
+
+    def test_telegram_verifies_certs_and_refuses_redirects(self):
+        with mock.patch.object(vw.requests, "post", return_value=mock.Mock(status_code=200)) as post:
+            vw.send_telegram("1:x", "1", "hi")
+        self.assertIs(post.call_args.kwargs["verify"], True)
+        self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+
+    def test_no_commands_built_from_downloaded_data(self):
+        """Only these fixed argv lists are ever run; nothing from a feed reaches a command."""
+        src = (vw.BASE_DIR / "vuln_watcher.py").read_text()
+        self.assertEqual(src.count("run_cmd(["), 2)
+        self.assertIn('run_cmd(["dpkg-query", "-W", "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}\\n"])', src)
+        self.assertIn('run_cmd(["apt", "list", "--upgradable"])', src)
+        self.assertEqual(src.count("subprocess."), 2)  # the run() inside run_cmd + its exception
+        for bad in ("os.system", "shell=True", "eval(", "exec(", "os.popen", "pip install"):
+            self.assertNotIn(bad, src)
+
+
+# ---------- Ubuntu OVAL ----------
+
+KERNEL = "6.8.0-147-generic"
+
+
+def sample_oval(cves=None):
+    entries = load_sample()[0]
+    wanted = set(cves or [e["cve"] for e in entries] + ["CVE-2099-1004", "CVE-2099-1005",
+                                                        "CVE-2099-1006", "CVE-2099-1007"])
+    with open(DATA / "oval_sample.xml", "rb") as f:
+        return vw.parse_oval(f, wanted)
+
+
+def sample_host():
+    return vw.host_facts(load_sample()[1], KERNEL, "x86_64")
+
+
+class VersionTests(unittest.TestCase):
+    PAIRS = [
+        ("1.0", "1.0"), ("1.0", "1.1"), ("1.0~rc1", "1.0"), ("1.0", "1.0+b1"), ("1:0.1", "2.0"),
+        ("1.9.15p5-3ubuntu5.24.04.4", "1.9.15p5-3ubuntu5.24.04.5"),
+        ("1:9.6p1-3ubuntu13.20", "1:9.6p1-3ubuntu13.5"), ("0:6.8.0-147", "0:6.8.0-117"),
+        ("6.8.0-147", "6.8.0-1000"), ("2.39-0ubuntu8.9", "2.39-0ubuntu8.10"),
+        ("3.0.13-0ubuntu3.16", "3.0.13-0ubuntu3.6"), ("1.0-1", "1.0"), ("1.0a", "1.0+"),
+        ("1.0~~", "1.0~"), ("1.0.0", "1.0"), ("001.2", "1.2"), ("2:1.0", "1:9.9"),
+        ("1.2.3-1ubuntu0.1", "1.2.3-1"), ("10.02.1~dfsg1-0ubuntu7.10", "10.02.1~dfsg1-0ubuntu7.9"),
+        ("1:2.43.0-1ubuntu7.4", "1:2.43.0-1ubuntu7.3"), ("5.2.21-2ubuntu4", "5.2.21-2ubuntu3"),
+    ]
+
+    def test_compare_matches_dpkg(self):
+        if not Path("/usr/bin/dpkg").exists():
+            self.skipTest("dpkg not available")
+        import subprocess
+        for a, b in self.PAIRS:
+            for op, want in (("lt", lambda c: c < 0), ("eq", lambda c: c == 0), ("gt", lambda c: c > 0)):
+                rc = subprocess.run(["/usr/bin/dpkg", "--compare-versions", a, op, b]).returncode
+                self.assertEqual(rc == 0, want(vw.compare_versions(a, b)), f"{a} {op} {b}")
+
+    def test_rejects_junk(self):
+        for junk in ("", "abc", "1.0 ; rm -rf /", "--help", "1.0\n", "x:1.0", None):
+            with self.assertRaises(ValueError):
+                vw.compare_versions(junk, "1.0")
+
+
+class OvalTests(unittest.TestCase):
+    def setUp(self):
+        self.oval = sample_oval()
+        self.host = sample_host()
+
+    def findings(self, cve):
+        return vw.ubuntu_findings(cve, self.oval, self.host)
+
+    def test_parse_keeps_only_wanted_cves(self):
+        self.assertEqual(self.oval["generated"], "2026-09-15")
+        oval = sample_oval({"CVE-2021-4034"})
+        self.assertEqual(set(oval["defs"]), {"CVE-2021-4034"})
+
+    def test_fixed_package_installed_below_fix_is_affected(self):
+        self.assertEqual(self.findings("CVE-2021-4034"),
+                         {"polkitd": {"version": "124-2ubuntu1.24.04.4", "fixed": "124-2ubuntu1.24.04.5"}})
+
+    def test_fixed_package_installed_above_fix_is_not_affected(self):
+        self.assertEqual(self.findings("CVE-2023-38408"), {})  # 13.20 > 13.5
+
+    def test_unpatched_package_is_affected_without_fix(self):
+        self.assertEqual(self.findings("CVE-2099-1006"),
+                         {"bash": {"version": "5.2.21-2ubuntu4", "fixed": None}})
+
+    def test_running_kernel_below_fix(self):
+        self.assertEqual(self.findings("CVE-2024-1086"),
+                         {"linux-image-6.8.0-147-generic": {"version": "6.8.0-147.147",
+                                                            "fixed": "6.8.0-150"}})
+
+    def test_running_kernel_above_fix(self):
+        self.assertEqual(self.findings("CVE-2099-1004"), {})
+
+    def test_running_kernel_unpatched(self):
+        self.assertEqual(self.findings("CVE-2099-1005"),
+                         {"linux-image-6.8.0-147-generic": {"version": "6.8.0-147.147", "fixed": None}})
+
+    def test_other_kernel_flavour_not_affected(self):
+        host = vw.host_facts(load_sample()[1], "6.8.0-147-aws", "x86_64")
+        self.assertEqual(vw.ubuntu_findings("CVE-2099-1004", self.oval, host), {})
+
+    def test_machine_class_separates_riscv_from_x86(self):
+        self.assertEqual(self.findings("CVE-2099-1004"), {})  # x86_64: only the 'linux' branch applies
+        riscv = vw.host_facts(load_sample()[1], KERNEL, "riscv64")
+        self.assertEqual(vw.ubuntu_findings("CVE-2099-1004", self.oval, riscv),
+                         {"linux-image-6.8.0-147-generic": {"version": "6.8.0-147.147",
+                                                            "fixed": "6.8.0-9999"}})
+
+    def test_unknown_construct_raises(self):
+        with self.assertRaises(vw.OvalUnsupported):
+            self.findings("CVE-2099-1007")
+
+    def test_verify_kev(self):
+        kept, counts = vw.verify_kev(sample_matches(), self.oval, self.host)
+        by_cve = {m["cve"]: m for m in kept}
+        # sudo CVE-2021-3156 absent from OVAL and old -> dropped; openssh fixed -> dropped
+        self.assertEqual(set(by_cve), {"CVE-2021-4034", "CVE-2024-1086", "CVE-2025-68613",
+                                       "CVE-2099-0001"})
+        self.assertEqual(counts, {"affected": 2, "unverified": 2, "dropped": 2})
+        kernel = by_cve["CVE-2024-1086"]["packages"]
+        self.assertEqual([(p["name"], p["key"], p["status"], p["fixed"]) for p in kernel],
+                         [("linux-image-6.8.0-147-generic", "linux-image-*", "affected", "6.8.0-150")])
+        self.assertEqual(by_cve["CVE-2099-0001"]["packages"][0]["note"], "not in Ubuntu data yet")
+        self.assertEqual(by_cve["CVE-2025-68613"]["packages"][0]["note"], "container image")
+
+    def test_dedupe_still_works_after_verification(self):
+        kept, _ = vw.verify_kev(sample_matches(), self.oval, self.host)
+        state = empty_state()
+        vw.mark_seen(kept, state, TODAY)
+        self.assertIn("CVE-2024-1086|linux-image-*", state["seen_kev"])
+        self.assertIn("CVE-2021-4034|polkitd", state["seen_kev"])
+        again, _ = vw.verify_kev(sample_matches(), self.oval, self.host)
+        self.assertEqual(vw.filter_new(again, state), [])
+        # a reboot into a newer, still vulnerable kernel is not re-reported
+        later = vw.host_facts(load_sample()[1] + [
+            {"name": "linux-image-6.8.0-149-generic", "version": "6.8.0-149.149", "source": "dpkg"}],
+            "6.8.0-149-generic", "x86_64")
+        matches = vw.match_kev(*load_sample()[:1], load_sample()[1] + [
+            {"name": "linux-image-6.8.0-149-generic", "version": "6.8.0-149.149", "source": "dpkg"}],
+            load_sample()[2])
+        again, _ = vw.verify_kev(matches, self.oval, later)
+        self.assertEqual(vw.filter_new(again, state), [])
+
+    def test_message_shows_ubuntu_status(self):
+        kept, _ = vw.verify_kev(sample_matches(), self.oval, self.host)
+        msg = vw.build_message(kept, [], 0, [], [], TODAY, {}, KERNEL)
+        self.assertIn("<b>CVE-2024-1086</b> Linux Kernel\n  linux-image-6.8.0-147-generic 6.8.0-147.147\n"
+                      "  EPSS n/a · fixed in 6.8.0-150", msg)
+        self.assertIn("polkitd 124-2ubuntu1.24.04.4\n  EPSS n/a · fixed in 124-2ubuntu1.24.04.5", msg)
+        self.assertIn("unverified: not in Ubuntu data yet", msg)
+        self.assertIn("Unverified items are name matches", msg)
+
+    def test_oval_text_is_escaped(self):
+        m = {"cve": "CVE-2099-1", "vendor": "x", "product": "y", "due": "", "ransomware": "",
+             "packages": [{"name": "p<b>", "version": "1<i>", "source": "dpkg", "key": "p",
+                           "status": "affected", "fixed": "2</b><a href='x'>"}]}
+        msg = vw.build_message([m], [], 0, [], [], TODAY, {})
+        self.assertNotIn("<a href", msg)
+        self.assertIn("fixed in 2&lt;/b&gt;&lt;a href='x'&gt;", msg)
+        self.assertIn("p&lt;b&gt; 1&lt;i&gt;", msg)
+
+
+class OvalSafetyTests(unittest.TestCase):
+    BOMB = (b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;&a;">]>'
+            b'<r>&b;</r>')
+    XXE = (b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
+           b'<r>&x;</r>')
+
+    def test_dtd_and_entities_refused(self):
+        import io
+        for doc in (self.BOMB, self.XXE):
+            with self.assertRaises(vw.defusedxml.DefusedXmlException):
+                vw.parse_oval(io.BytesIO(doc), set())
+
+    def test_fetch_oval_turns_bad_xml_into_feed_error(self):
+        import bz2
+        for body in (bz2.compress(self.XXE), b"not bzip2", bz2.compress(b"<a><b></a>")):
+            with mock.patch.object(vw, "fetch_bytes", return_value=body):
+                with self.assertRaises(vw.FeedError):
+                    vw.fetch_oval("noble", {"CVE-2024-1086"})
+
+    def test_decompressed_size_cap(self):
+        import bz2
+        with mock.patch.object(vw, "MAX_OVAL_XML_BYTES", 100), \
+                mock.patch.object(vw, "fetch_bytes", return_value=bz2.compress(b"<a>" + b" " * 10000 + b"</a>")):
+            with self.assertRaisesRegex(vw.FeedError, "too large"):
+                vw.fetch_oval("noble", set())
+
+    def test_codename(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "os-release"
+            p.write_text('NAME="Ubuntu"\nVERSION_CODENAME=noble\n')
+            self.assertEqual(vw.ubuntu_codename(p), "noble")
+            p.write_text("VERSION_CODENAME=../../evil\n")
+            self.assertIsNone(vw.ubuntu_codename(p))
+
+
+class DpkgStatusTests(unittest.TestCase):
+    def test_removed_packages_are_not_installed(self):
+        out = "bash\t5.2\tii \nold-kernel\t6.8.0-106.106\trc \nheld\t1.0\thi \nghost\t\tun \n"
+        self.assertEqual([p["name"] for p in vw.parse_dpkg(out)], ["bash", "held"])
 
 
 if __name__ == "__main__":

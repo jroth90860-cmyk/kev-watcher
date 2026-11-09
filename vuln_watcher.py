@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """vuln-watcher: daily summary of new, relevant vulnerabilities sent to Telegram.
 
-Sources: CISA KEV catalog (name-matched to installed packages and Docker images),
-pending Ubuntu security updates from the local apt cache, and FIRST EPSS scores.
+Sources: CISA KEV catalog (name-matched to installed packages and Docker images, then
+checked against Ubuntu's CVE OVAL data), pending Ubuntu security updates from the local
+apt cache, and FIRST EPSS scores.
 """
 import argparse
+import bz2
 import fnmatch
 import html
+import io
 import json
 import os
 import re
@@ -17,6 +20,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import defusedxml
+import defusedxml.ElementTree as SafeET
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -28,14 +33,19 @@ DEFAULT_DOCKER_IMAGES_FILE = Path("/var/lib/vuln-watcher/docker-images.txt")
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 EPSS_URL = "https://api.first.org/data/v1/epss"
 TELEGRAM_API = "https://api.telegram.org"
+OVAL_URL = "https://security-metadata.canonical.com/oval/com.ubuntu.{}.cve.oval.xml.bz2"
+OS_RELEASE = Path("/etc/os-release")
 HTTP_TIMEOUT = (10, 30)  # connect, read seconds
 MAX_FEED_BYTES = 50 * 1024 * 1024
+MAX_OVAL_XML_BYTES = 1024 * 1024 * 1024  # decompressed cap (noble is ~240 MB)
 TELEGRAM_LIMIT = 4096
 EPSS_BATCH = 50
 STALE_SECONDS = 2 * 86400
 APT_STAMPS = [Path("/var/lib/apt/periodic/update-success-stamp"), Path("/var/lib/apt/lists/partial")]
 
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+CODENAME_RE = re.compile(r"^[a-z]{3,20}$")
+DEB_VERSION_RE = re.compile(r"^(?:\d+:)?[0-9][A-Za-z0-9.+~:-]*$")
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 APT_RE = re.compile(r"^(?P<name>[^/\s]+)/(?P<sources>\S+)\s+(?P<candidate>\S+)\s+\S+"
                     r"\s+\[upgradable from: (?P<installed>[^\]\s]+)\]")
@@ -90,11 +100,17 @@ class FeedError(Exception):
     pass
 
 
-def fetch_json(url, session=None):
-    """GET a URL and return parsed JSON, raising FeedError with a short reason."""
+def fetch_bytes(url, session=None):
+    """GET an https URL with certificate verification and no redirects (so a redirect can
+    never downgrade to plain http). Returns the body, raising FeedError with a short reason."""
+    if not url.startswith("https://"):
+        raise FeedError("refusing non-HTTPS URL")
     get = (session or requests).get
     try:
-        resp = get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT}, stream=True)
+        resp = get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT}, stream=True,
+                   verify=True, allow_redirects=False)
+        if resp.is_redirect:
+            raise FeedError(f"unexpected redirect (HTTP {resp.status_code})")
         resp.raise_for_status()
         body = resp.raw.read(MAX_FEED_BYTES + 1, decode_content=True)
     except requests.Timeout:
@@ -105,6 +121,12 @@ def fetch_json(url, session=None):
         raise FeedError(f"network error ({type(e).__name__})")
     if len(body) > MAX_FEED_BYTES:
         raise FeedError("response too large")
+    return body
+
+
+def fetch_json(url, session=None):
+    """GET an https URL and return parsed JSON, raising FeedError with a short reason."""
+    body = fetch_bytes(url, session)
     try:
         return json.loads(body)
     except ValueError:
@@ -175,11 +197,17 @@ def run_cmd(args):
 
 
 def parse_dpkg(output):
+    """Lines of 'package version' or tab-separated 'package<TAB>version<TAB>status-abbrev'.
+    With a status column, only installed packages (second letter 'i') are kept: removed
+    packages with leftover config ('rc') still report a version but are not installed."""
     pkgs = []
     for line in output.splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            pkgs.append({"name": parts[0].split(":")[0], "version": parts[1], "source": "dpkg"})
+        parts = [p.strip() for p in line.split("\t")] if "\t" in line else line.split()
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            continue
+        if len(parts) >= 3 and parts[2][1:2] != "i":
+            continue
+        pkgs.append({"name": parts[0].split(":")[0], "version": parts[1], "source": "dpkg"})
     return pkgs
 
 
@@ -294,6 +322,371 @@ def match_kev(entries, inventory, aliases):
         if hits:
             matches.append({**e, "packages": sorted(hits.values(), key=lambda i: i["name"])})
     return matches
+
+
+# ---------- Debian version comparison ----------
+# Pure Python port of dpkg's verrevcmp(), so no downloaded string is ever passed to a command.
+
+def _char_order(c):
+    if c == "~":
+        return -1
+    if c.isascii() and c.isalpha():
+        return ord(c)
+    return ord(c) + 256
+
+
+def _verrevcmp(a, b):
+    i = j = 0
+    while i < len(a) or j < len(b):
+        while (i < len(a) and not a[i].isdigit()) or (j < len(b) and not b[j].isdigit()):
+            ac = _char_order(a[i]) if i < len(a) and not a[i].isdigit() else 0
+            bc = _char_order(b[j]) if j < len(b) and not b[j].isdigit() else 0
+            if ac != bc:
+                return ac - bc
+            i += 1
+            j += 1
+        while i < len(a) and a[i] == "0":
+            i += 1
+        while j < len(b) and b[j] == "0":
+            j += 1
+        first_diff = 0
+        while i < len(a) and a[i].isdigit() and j < len(b) and b[j].isdigit():
+            if not first_diff:
+                first_diff = ord(a[i]) - ord(b[j])
+            i += 1
+            j += 1
+        if i < len(a) and a[i].isdigit():
+            return 1
+        if j < len(b) and b[j].isdigit():
+            return -1
+        if first_diff:
+            return first_diff
+    return 0
+
+
+def _split_version(v):
+    if not isinstance(v, str) or not v.isascii() or not DEB_VERSION_RE.fullmatch(v):
+        raise ValueError(f"not a Debian version: {clean(v, 60)!r}")
+    epoch, rest = v.split(":", 1) if ":" in v else ("0", v)  # epoch: up to the first colon
+    upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
+    if not upstream:
+        raise ValueError(f"not a Debian version: {clean(v, 60)!r}")
+    return int(epoch), upstream, revision
+
+
+def compare_versions(a, b):
+    """Negative, zero or positive like dpkg --compare-versions. ValueError on junk input."""
+    ea, ua, ra = _split_version(a)
+    eb, ub, rb = _split_version(b)
+    if ea != eb:
+        return ea - eb
+    return _verrevcmp(ua, ub) or _verrevcmp(ra, rb)
+
+
+# ---------- Ubuntu OVAL ----------
+# Canonical's CVE OVAL lists, per release, every CVE that affects or affected an Ubuntu
+# package, with the binary packages and fixed version. CVEs that never affected the release
+# (e.g. fixed before it shipped) are absent. Only the OVAL constructs Canonical uses are
+# supported; anything else makes the CVE "unverified" instead of silently passing or failing.
+
+class OvalUnsupported(Exception):
+    pass
+
+
+def ubuntu_codename(path=OS_RELEASE):
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "VERSION_CODENAME":
+            value = value.strip().strip('"')
+            return value if CODENAME_RE.match(value) else None
+    return None
+
+
+class CappedReader:
+    """File wrapper that raises FeedError once more than `limit` bytes were read."""
+
+    def __init__(self, f, limit):
+        self.f, self.left = f, limit
+
+    def read(self, n=-1):
+        data = self.f.read(n if n and n > 0 else 1 << 20)
+        self.left -= len(data)
+        if self.left < 0:
+            raise FeedError("OVAL too large")
+        return data
+
+
+def _local(el):
+    return el.tag.rsplit("}", 1)[-1]
+
+
+def _criteria_tree(el):
+    kind, neg = _local(el), el.get("negate") == "true"
+    if kind == "criteria":
+        return ("criteria", el.get("operator", "AND"), neg, [_criteria_tree(c) for c in el])
+    if kind == "criterion":
+        return ("criterion", el.get("test_ref"), neg)
+    if kind == "extend_definition":
+        return ("extend", el.get("applicability_check") == "true", neg)
+    return ("unknown", kind, neg)
+
+
+def _local_variable(el):
+    """Only the shape Canonical uses for the running kernel: literal + regex capture of uname."""
+    unsupported = {"kind": "unsupported"}
+    concat = [c for c in el if _local(c) == "concat"]
+    if len(concat) != 1:
+        return unsupported
+    prefix, pattern = "", None
+    for c in concat[0]:
+        kind = _local(c)
+        if kind == "literal_component" and pattern is None:
+            prefix += c.text or ""
+        elif kind == "regex_capture" and pattern is None:
+            comps = list(c)
+            if len(comps) != 1 or comps[0].get("item_field") != "os_release":
+                return unsupported
+            pattern = c.get("pattern")
+        else:
+            return unsupported
+    if not pattern:
+        return unsupported
+    return {"kind": "uname_capture", "prefix": prefix, "pattern": pattern}
+
+
+def parse_oval(stream, cves):
+    """Stream-parse OVAL XML with defusedxml (no DTDs, entities or external references).
+
+    Keeps definitions only for the given CVEs, plus all tests/objects/states/variables.
+    """
+    oval = {"generated": "", "defs": {}, "tests": {}, "objects": {}, "states": {}, "vars": {}}
+    for _, el in SafeET.iterparse(stream, events=("end",), forbid_dtd=True):
+        kind, el_id = _local(el), el.get("id")
+        if kind == "timestamp" and not oval["generated"]:
+            oval["generated"] = clean(el.text, 10)
+        elif kind == "definition":
+            if el.get("class") == "vulnerability":
+                refs = {r.get("ref_id") for r in el.iter()
+                        if _local(r) == "reference" and r.get("source") == "CVE"}
+                wanted = refs & cves
+                if wanted:
+                    crit = [c for c in el if _local(c) == "criteria"]
+                    tree = _criteria_tree(crit[0]) if len(crit) == 1 else ("unknown", "criteria", False)
+                    for cve in wanted:
+                        oval["defs"].setdefault(cve, []).append(tree)
+            el.clear()
+        elif kind.endswith("_test") and el_id:
+            refs = {_local(c): c.get(f"{_local(c)}_ref") for c in el}
+            oval["tests"][el_id] = {"kind": kind, "check": el.get("check"),
+                                    "existence": el.get("check_existence"),
+                                    "object": refs.get("object"), "state": refs.get("state")}
+            el.clear()
+        elif kind.endswith("_object") and el_id:
+            obj = {"kind": kind}
+            for c in el:
+                if _local(c) == "name":
+                    obj["name_var"] = c.get("var_ref")
+                    obj["name"] = (c.text or "").strip()
+                elif _local(c) == "var_ref":
+                    obj["var"] = (c.text or "").strip()
+            oval["objects"][el_id] = obj
+            el.clear()
+        elif kind.endswith("_state") and el_id:
+            oval["states"][el_id] = {"kind": kind, "fields": {
+                _local(c): (c.get("operation", "equals"), (c.text or "").strip(), c.get("datatype"))
+                for c in el}}
+            el.clear()
+        elif kind == "constant_variable" and el_id:
+            oval["vars"][el_id] = {"kind": "constant",
+                                   "values": [(v.text or "").strip() for v in el if _local(v) == "value"]}
+            el.clear()
+        elif kind == "local_variable" and el_id:
+            oval["vars"][el_id] = _local_variable(el)
+            el.clear()
+    return oval
+
+
+def fetch_oval(codename, cves, session=None):
+    body = fetch_bytes(OVAL_URL.format(codename), session)
+    stream = CappedReader(bz2.BZ2File(io.BytesIO(body)), MAX_OVAL_XML_BYTES)
+    try:
+        oval = parse_oval(stream, set(cves))
+    except (OSError, EOFError, ValueError, SafeET.ParseError, defusedxml.DefusedXmlException) as e:
+        raise FeedError(f"unreadable ({type(e).__name__})")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", oval["generated"]):
+        raise FeedError("no generation timestamp")
+    return oval
+
+
+def _single_field(state, name):
+    if set(state["fields"]) != {name}:
+        raise OvalUnsupported(f"state fields {sorted(state['fields'])}")
+    return state["fields"][name]
+
+
+def _lt(a, b):
+    try:
+        return compare_versions(a, b) < 0
+    except ValueError as e:
+        raise OvalUnsupported(str(e))
+
+
+def _eval_test(test_id, oval, host):
+    """Return (result, findings). A finding is {name, version, fixed|None}."""
+    test = oval["tests"].get(test_id)
+    if not test:
+        raise OvalUnsupported("missing test")
+    obj = oval["objects"].get(test["object"])
+    state = oval["states"].get(test["state"]) if test["state"] else None
+    if obj is None or (test["state"] and state is None):
+        raise OvalUnsupported("missing object/state")
+    kernel = {"name": host["kernel_pkg"], "version": host["kernel_pkg_version"]}
+
+    if test["kind"] == "dpkginfo_test":
+        if test["check"] != "at least one" or test["existence"] != "at_least_one_exists":
+            raise OvalUnsupported("dpkginfo check mode")
+        if obj.get("name_var"):
+            var = oval["vars"].get(obj["name_var"], {})
+            if var.get("kind") != "constant":
+                raise OvalUnsupported("package name variable")
+            names = var["values"]
+        else:
+            names = [obj.get("name", "")]
+        present = [(n, host["dpkg"][n]) for n in names if n in host["dpkg"]]
+        if state is None:  # Ubuntu: affected, no fix yet
+            hits = [(n, v, None) for n, v in present]
+        else:
+            op, fixed, datatype = _single_field(state, "evr")
+            if op != "less than" or datatype != "debian_evr_string":
+                raise OvalUnsupported(f"evr {op}")
+            hits = [(n, v, fixed) for n, v in present if _lt(v, fixed)]
+        return bool(hits), [{"name": n, "version": v, "fixed": f} for n, v, f in hits]
+
+    if test["kind"] == "uname_test":  # "Is kernel flavour X running?" (optionally on arch Y)
+        if state is None:
+            raise OvalUnsupported("uname test without state")
+        fields = state["fields"]
+        if "os_release" not in fields or set(fields) - {"os_release", "machine_class"}:
+            raise OvalUnsupported(f"state fields {sorted(fields)}")
+        op, pattern, _ = fields["os_release"]
+        if op != "pattern match":
+            raise OvalUnsupported(f"uname {op}")
+        ok = re.search(pattern, host["kernel"]) is not None
+        if "machine_class" in fields:  # e.g. linux-riscv also reports 6.8.0-NN-generic
+            mop, machine, _ = fields["machine_class"]
+            if mop != "equals":
+                raise OvalUnsupported(f"machine_class {mop}")
+            ok = ok and machine == host["machine"]
+        return ok, [{**kernel, "fixed": None}] if ok else []
+
+    if test["kind"] == "variable_test":  # running kernel version < fixed version
+        if test["check"] != "all" or state is None:
+            raise OvalUnsupported("variable check mode")
+        var = oval["vars"].get(obj.get("var"), {})
+        if var.get("kind") != "uname_capture":
+            raise OvalUnsupported("variable source")
+        m = re.search(var["pattern"], host["kernel"])
+        if not m or not m.groups():
+            raise OvalUnsupported("kernel release not recognised")
+        op, fixed, datatype = _single_field(state, "value")
+        if op != "less than" or datatype != "debian_evr_string":
+            raise OvalUnsupported(f"variable {op}")
+        ok = _lt(var["prefix"] + m.group(1), fixed)
+        return ok, [{**kernel, "fixed": fixed}] if ok else []
+
+    raise OvalUnsupported(test["kind"])
+
+
+def eval_criteria(node, oval, host):
+    """Evaluate a criteria tree. Findings only come from branches that are true."""
+    kind, neg = node[0], node[2]
+    if kind == "criteria":
+        op, children = node[1], node[3]
+        results = [eval_criteria(c, oval, host) for c in children]
+        if op == "AND":
+            ok = all(r for r, _ in results)
+        elif op == "OR":
+            ok = any(r for r, _ in results)
+        else:
+            raise OvalUnsupported(f"operator {op}")
+        findings = [f for r, fs in results if r for f in fs] if ok else []
+    elif kind == "criterion":
+        ok, findings = _eval_test(node[1], oval, host)
+    elif kind == "extend" and node[1]:
+        ok, findings = True, []  # "this release is installed": we fetched this release's file
+    else:
+        raise OvalUnsupported(f"criteria element {node[1]}")
+    if neg:
+        return not ok, []
+    return ok, findings
+
+
+def _strip_epoch0(v):
+    return v[2:] if v and v.startswith("0:") else v
+
+
+def ubuntu_findings(cve, oval, host):
+    """Per-package verdicts for one CVE: {name: {version, fixed}} (fixed None = no fix yet)."""
+    out = {}
+    for tree in oval["defs"].get(cve, []):
+        ok, findings = eval_criteria(tree, oval, host)
+        for f in findings if ok else []:
+            cur = out.get(f["name"])
+            if cur is None or (cur["fixed"] is None and f["fixed"]):
+                out[f["name"]] = {"version": f["version"], "fixed": _strip_epoch0(f["fixed"])}
+    return out
+
+
+def host_facts(inventory, kernel_release, machine):
+    dpkg = {i["name"]: i["version"] for i in inventory if i["source"] == "dpkg"}
+    kernel_pkg = f"linux-image-{kernel_release}"
+    return {"dpkg": dpkg, "kernel": kernel_release, "machine": machine, "kernel_pkg": kernel_pkg,
+            "kernel_pkg_version": dpkg.get(kernel_pkg, kernel_release)}
+
+
+def verify_kev(matches, oval, host):
+    """Keep only KEV name matches that Ubuntu's OVAL says affect this host.
+
+    Per match:
+      - CVE in OVAL: packages become the installed binaries Ubuntu flags (installed version
+        below the fixed version, or no fix yet). None flagged -> dropped.
+      - CVE not in OVAL: dropped (never affected this release), unless KEV added it after the
+        OVAL file was generated -> kept as "unverified".
+      - OVAL rule we can't evaluate, or a Docker image -> kept as "unverified".
+    Dedupe keys are preserved for packages that were name-matched (e.g. 'linux-image-*').
+    Returns (kept, counts).
+    """
+    kept, counts = [], {"affected": 0, "unverified": 0, "dropped": 0}
+    for m in matches:
+        dpkg_pkgs = [p for p in m["packages"] if p["source"] == "dpkg"]
+        pkgs = [{**p, "status": "unverified", "note": "container image"}
+                for p in m["packages"] if p["source"] != "dpkg"]
+        if dpkg_pkgs:
+            if m["cve"] not in oval["defs"]:
+                if m["date_added"] > oval["generated"]:
+                    pkgs += [{**p, "status": "unverified", "note": "not in Ubuntu data yet"}
+                             for p in dpkg_pkgs]
+            else:
+                try:
+                    found = ubuntu_findings(m["cve"], oval, host)
+                except OvalUnsupported:
+                    pkgs += [{**p, "status": "unverified", "note": "Ubuntu rule not understood"}
+                             for p in dpkg_pkgs]
+                else:
+                    keys = {p["name"]: p["key"] for p in dpkg_pkgs}
+                    pkgs += [{"name": name, "version": f["version"], "source": "dpkg",
+                              "key": keys.get(name, name), "status": "affected", "fixed": f["fixed"]}
+                             for name, f in sorted(found.items())]
+        if not pkgs:
+            counts["dropped"] += 1
+            continue
+        counts["affected" if any(p["status"] == "affected" for p in pkgs) else "unverified"] += 1
+        kept.append({**m, "packages": pkgs})
+    return kept, counts
 
 
 # ---------- state / dedupe ----------
@@ -414,6 +807,11 @@ def format_kev_item(m, epss, pending, kernel_release=None):
     if len(pkgs) > 1:
         pkg_txt += f" +{len(pkgs) - 1} more"
     details = [format_epss(epss.get(m["cve"]))]
+    if first.get("status") == "affected":
+        details.append(f"fixed in {esc(first['fixed'], 60)}" if first.get("fixed")
+                       else "no Ubuntu fix yet")
+    elif first.get("status") == "unverified":
+        details.append(f"unverified: {esc(first.get('note', ''), 60)}")
     if m["due"]:
         details.append(f"due {esc(m['due'])}")
     if m["ransomware"].lower() == "known":
@@ -458,7 +856,7 @@ def build_message(new_kev, new_updates, total_updates, errors, notes, today, eps
         out += [f"⚠️ {esc(e)}" for e in errors]
         out += [esc(n) for n in notes]
         for title, lines, n in (
-                (f"Actively exploited (KEV) — {len(kev_lines)} new possible", kev_lines, shown[0]),
+                (f"Actively exploited (KEV) — {len(kev_lines)} new", kev_lines, shown[0]),
                 (f"Security updates pending — {len(upd_lines)} new, {total_updates} total",
                  upd_lines, shown[1])):
             if lines:
@@ -466,8 +864,8 @@ def build_message(new_kev, new_updates, total_updates, errors, notes, today, eps
                 out += lines[:n]
                 if len(lines) > n:
                     out.append(f"…and {len(lines) - n} more")
-        if kev_lines:
-            out.append("\n<i>KEV matches are by name: verify the version is affected.</i>")
+        if any(p.get("status") != "affected" for m in new_kev for p in m["packages"]):
+            out.append("\n<i>Unverified items are name matches Ubuntu's data could not confirm.</i>")
         return "\n".join(out)
 
     return fit(render, [kev_lines, upd_lines])
@@ -499,9 +897,11 @@ def forward_payload(new_kev, epss, today):
             "vulnerability_name": m["name"], "date_added": m["date_added"],
             "due_date": m["due"], "known_ransomware": m["ransomware"],
             "epss": epss.get(m["cve"]),
-            "packages": [{"name": p["name"], "version": p["version"], "source": p["source"]}
+            "packages": [{"name": p["name"], "version": p["version"], "source": p["source"],
+                          "ubuntu_status": p.get("status"), "fixed_version": p.get("fixed")}
                          for p in m["packages"]],
-            "match_type": "possible (name-based)",
+            "match_type": ("ubuntu-oval" if all(p.get("status") == "affected" for p in m["packages"])
+                           else "unverified (name-based)"),
         } for m in new_kev],
     }
 
@@ -526,7 +926,8 @@ def send_telegram(token, chat_id, text):
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
                "disable_web_page_preview": True}
     try:
-        resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+        resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT, verify=True,
+                             allow_redirects=False)
     except requests.RequestException as e:
         raise RuntimeError(f"Telegram send failed: {type(e).__name__}") from None
     if resp.status_code != 200:
@@ -572,7 +973,7 @@ def main(argv=None):
     errors, notes = [], []
 
     # Inventory
-    dpkg_out = run_cmd(["dpkg-query", "-W", "-f=${Package} ${Version}\n"])
+    dpkg_out = run_cmd(["dpkg-query", "-W", "-f=${Package}\t${Version}\t${db:Status-Abbrev}\n"])
     inventory = parse_dpkg(dpkg_out) if dpkg_out else []
     if dpkg_out is None:
         errors.append("dpkg-query failed; package inventory empty")
@@ -590,12 +991,32 @@ def main(argv=None):
     except FeedError as e:
         entries = []
         errors.append(f"CISA KEV feed unavailable: {e}")
-    matches = match_kev(entries, inventory, load_aliases())
+    name_matches = match_kev(entries, inventory, load_aliases())
+
+    # Ubuntu OVAL: keep only matches Ubuntu says affect this host. If the check can't run,
+    # report no KEV items (and mark none seen) so the next run checks them properly.
+    matches, oval_ok = [], False
+    if name_matches:
+        codename = ubuntu_codename()
+        try:
+            if not codename:
+                raise FeedError("cannot read Ubuntu release from /etc/os-release")
+            oval = fetch_oval(codename, {m["cve"] for m in name_matches})
+        except FeedError as e:
+            errors.append(f"Ubuntu OVAL unavailable ({e}); KEV matches not checked")
+        else:
+            oval_ok = True
+            matches, counts = verify_kev(name_matches, oval,
+                                         host_facts(inventory, os.uname().release,
+                                                    os.uname().machine))
+            log(f"note: Ubuntu {codename} OVAL {oval['generated']}: {len(name_matches)} KEV name "
+                f"matches -> {counts['affected']} affected, {counts['unverified']} unverified, "
+                f"{counts['dropped']} not affected")
     state = load_state()
 
     if args.baseline:
-        if not entries:
-            log(f"error: baseline needs the KEV feed: {'; '.join(errors)}")
+        if not entries or (name_matches and not oval_ok):
+            log(f"error: baseline needs the KEV feed and Ubuntu OVAL: {'; '.join(errors)}")
             return 1
         before = len(state["seen_kev"])
         mark_seen(matches, state, today)
