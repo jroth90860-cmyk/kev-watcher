@@ -1,5 +1,7 @@
 .env
 state.json
 state.tmp
+nvd_cache.json
+nvd_cache.tmp
 __pycache__/
 *.pyc

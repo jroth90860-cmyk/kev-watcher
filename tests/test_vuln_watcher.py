@@ -304,6 +304,205 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(msg.count("…and"), 2)
 
 
+class SeverityLineTests(unittest.TestCase):
+    def test_no_cve_means_no_cve_mapped(self):
+        self.assertEqual(vw.format_severity_line(None, None, {}, {}, False), "no CVE mapped")
+        self.assertEqual(vw.format_severity_line("USN-1-1", None, {}, {}, False), "no CVE mapped")
+
+    def test_known_cve_without_usn_still_shows_cvss_and_epss(self):
+        # A KEV match always has its CVE even when Ubuntu has not published a USN for it yet;
+        # that must not collapse to "no CVE mapped" and hide a cached CVSS score.
+        cache = {"CVE-2021-3156": {"score": 7.8, "severity": "HIGH"}}
+        line = vw.format_severity_line(None, "CVE-2021-3156", cache, {"CVE-2021-3156": 0.94}, True)
+        self.assertEqual(line, "no USN | CVE-2021-3156 | 7.8 (HIGH) | 94.0% | KEV: yes")
+
+    def test_full_line_with_usn(self):
+        cache = {"CVE-2021-3156": {"score": 7.8, "severity": "HIGH"}}
+        line = vw.format_severity_line("USN-6789-1", "CVE-2021-3156", cache,
+                                       {"CVE-2021-3156": 0.94}, True)
+        self.assertEqual(line, "USN-6789-1 | CVE-2021-3156 | 7.8 (HIGH) | 94.0% | KEV: yes")
+
+    def test_cvss_pending_when_not_cached(self):
+        line = vw.format_severity_line("USN-6789-1", "CVE-2021-3156", {}, {}, False)
+        self.assertEqual(line, "USN-6789-1 | CVE-2021-3156 | CVSS pending | n/a | KEV: no")
+
+
+class UsnNvdTests(unittest.TestCase):
+    def test_parse_usn_page_filters_release_and_validates_ids(self):
+        data = {"notices": [
+            {"id": "USN-6789-1", "cves_ids": ["CVE-2021-3156", "bad; id"],
+             "release_packages": {"noble": [{"name": "sudo", "version": "1.9.15-3"}],
+                                   "jammy": [{"name": "sudo", "version": "1.9.9-1"}]}},
+            {"id": "not-a-usn-id", "cves_ids": ["CVE-2021-3156"], "release_packages": {}},
+            "garbage",
+        ]}
+        out = vw.parse_usn_page(data, "noble")
+        self.assertEqual(len(out), 1)  # the malformed id is dropped
+        self.assertEqual(out[0]["id"], "USN-6789-1")
+        self.assertEqual(out[0]["cves"], ["CVE-2021-3156"])  # junk CVE id dropped
+        self.assertEqual(out[0]["packages"], {"sudo": "1.9.15-3"})  # only this release's packages
+
+    def test_parse_usn_page_rejects_wrong_shape(self):
+        with self.assertRaises(vw.FeedError):
+            vw.parse_usn_page({"nope": []}, "noble")
+        with self.assertRaises(vw.FeedError):
+            vw.parse_usn_page(["list"], "noble")
+
+    def test_usn_lookup_by_cve_queries_per_cve_and_skips_junk(self):
+        urls = []
+
+        def fake_fetch(url):
+            urls.append(url)
+            return {"notices": [{"id": "USN-6789-1", "cves_ids": ["CVE-2021-3156"],
+                                  "release_packages": {"noble": []}}]}
+
+        result, err = vw.usn_lookup_by_cve("noble", ["CVE-2021-3156", "bad; id"], fetch=fake_fetch,
+                                           sleep=lambda s: None)
+        self.assertIsNone(err)
+        self.assertEqual(result, {"CVE-2021-3156": "USN-6789-1"})
+        self.assertEqual(len(urls), 1)  # junk id never reached the network
+        self.assertIn("cves=CVE-2021-3156", urls[0])
+        self.assertIn("release=noble", urls[0])
+
+    def test_usn_lookup_by_cve_degrades_on_feed_error(self):
+        def failing_fetch(url):
+            raise vw.FeedError("boom")
+
+        result, err = vw.usn_lookup_by_cve("noble", ["CVE-2021-3156"], fetch=failing_fetch,
+                                           sleep=lambda s: None)
+        self.assertEqual(result, {"CVE-2021-3156": None})
+        self.assertEqual(err, "boom")
+
+    def test_usn_lookup_by_cve_paces_requests(self):
+        sleeps = []
+
+        def fake_fetch(url):
+            return {"notices": []}
+
+        vw.usn_lookup_by_cve("noble", ["CVE-2021-3156", "CVE-2024-1086"], fetch=fake_fetch,
+                             sleep=sleeps.append)
+        self.assertEqual(sleeps, [vw.USN_RATE_DELAY])  # paced between requests, not before the first
+
+    def test_usn_lookup_by_package_stops_when_all_found(self):
+        pages = [
+            {"notices": [{"id": "USN-1-1", "cves_ids": ["CVE-2021-3156"],
+                          "release_packages": {"noble": [{"name": "sudo", "version": "1"}]}}]},
+            {"notices": [{"id": "USN-2-1", "cves_ids": ["CVE-2024-1086"],
+                          "release_packages": {"noble": [{"name": "vim", "version": "2"}]}}]},
+        ]
+        calls = []
+        sleeps = []
+
+        def fake_fetch(url):
+            calls.append(url)
+            return pages[len(calls) - 1]
+
+        found, err = vw.usn_lookup_by_package("noble", {"sudo", "vim"}, fetch=fake_fetch,
+                                              sleep=sleeps.append)
+        self.assertIsNone(err)
+        self.assertEqual(found["sudo"], ("USN-1-1", ["CVE-2021-3156"]))
+        self.assertEqual(found["vim"], ("USN-2-1", ["CVE-2024-1086"]))
+        self.assertEqual(len(calls), 2)  # stopped once both packages were found
+        self.assertEqual(sleeps, [vw.USN_RATE_DELAY])  # paced between pages, not before the first
+
+    def test_usn_lookup_by_package_bounded_by_max_pages(self):
+        def empty_fetch(url):
+            return {"notices": []}
+
+        found, err = vw.usn_lookup_by_package("noble", {"sudo"}, fetch=empty_fetch, max_pages=3,
+                                              sleep=lambda s: None)
+        self.assertEqual(found, {})
+        self.assertIsNone(err)
+
+    def test_parse_nvd_cvss_picks_primary_metric(self):
+        data = {"vulnerabilities": [{"cve": {"metrics": {"cvssMetricV31": [
+            {"type": "Secondary", "cvssData": {"baseScore": 5.0}},
+            {"type": "Primary", "cvssData": {"baseScore": 7.8, "baseSeverity": "HIGH"}},
+        ]}}}]}
+        self.assertEqual(vw.parse_nvd_cvss(data), (7.8, "HIGH"))
+
+    def test_parse_nvd_cvss_returns_none_when_absent(self):
+        self.assertIsNone(vw.parse_nvd_cvss({"vulnerabilities": []}))
+        self.assertIsNone(vw.parse_nvd_cvss({"vulnerabilities": [{"cve": {"metrics": {}}}]}))
+
+    def test_parse_nvd_cvss_rejects_out_of_range_or_bad_severity(self):
+        bad_score = {"vulnerabilities": [{"cve": {"metrics": {"cvssMetricV31": [
+            {"cvssData": {"baseScore": 11.0, "baseSeverity": "HIGH"}}]}}}]}
+        bad_severity = {"vulnerabilities": [{"cve": {"metrics": {"cvssMetricV31": [
+            {"cvssData": {"baseScore": 7.0, "baseSeverity": "<script>"}}]}}}]}
+        self.assertIsNone(vw.parse_nvd_cvss(bad_score))
+        self.assertIsNone(vw.parse_nvd_cvss(bad_severity))
+
+    def test_parse_nvd_cvss_rejects_wrong_shape(self):
+        with self.assertRaises(vw.FeedError):
+            vw.parse_nvd_cvss({"nope": []})
+
+    def test_enrich_cvss_caches_and_paces_requests(self):
+        cache = {}
+        sleeps = []
+
+        def fake_fetch(url, body, headers):
+            cve = url.rsplit("=", 1)[1]
+            return {"vulnerabilities": [{"cve": {"metrics": {"cvssMetricV31": [
+                {"cvssData": {"baseScore": 7.8, "baseSeverity": "HIGH"}}]}, "id": cve}}]}
+
+        changed, err = vw.enrich_cvss(
+            ["CVE-2021-3156", "CVE-2024-1086"], cache, api_key=None,
+            fetch=fake_fetch, sleep=sleeps.append)
+        self.assertTrue(changed)
+        self.assertIsNone(err)
+        self.assertEqual(cache["CVE-2021-3156"], {"score": 7.8, "severity": "HIGH"})
+        self.assertEqual(sleeps, [vw.NVD_RATE_DELAY])  # paced between requests, not before the first
+
+    def test_enrich_cvss_skips_already_cached_and_junk_ids(self):
+        cache = {"CVE-2021-3156": {"score": 1.0, "severity": "LOW"}}
+        calls = []
+
+        def fake_fetch(url, body, headers):
+            calls.append(url)
+            return {"vulnerabilities": []}
+
+        changed, err = vw.enrich_cvss(
+            ["CVE-2021-3156", "bad; id"], cache, api_key=None, fetch=fake_fetch, sleep=lambda s: None)
+        self.assertFalse(changed)
+        self.assertIsNone(err)
+        self.assertEqual(calls, [])  # already-cached and invalid ids never hit the network
+
+    def test_pick_cve_prefers_highest_scored_else_lowest_id(self):
+        cache = {"CVE-2024-0002": {"score": 9.0, "severity": "CRITICAL"},
+                  "CVE-2024-0001": {"score": 5.0, "severity": "MEDIUM"}}
+        self.assertEqual(vw.pick_cve(["CVE-2024-0001", "CVE-2024-0002"], cache), "CVE-2024-0002")
+        self.assertEqual(vw.pick_cve(["CVE-2024-0009", "CVE-2024-0001"], {}), "CVE-2024-0001")
+        self.assertIsNone(vw.pick_cve([], {}))
+
+    def test_nvd_cache_roundtrip_and_corrupt_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "nvd_cache.json"
+            self.assertEqual(vw.load_nvd_cache(path), {})  # missing
+            vw.save_nvd_cache({"CVE-2021-3156": {"score": 7.8, "severity": "HIGH"}}, path)
+            self.assertEqual(vw.load_nvd_cache(path)["CVE-2021-3156"]["score"], 7.8)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            path.write_text("{not json")
+            self.assertEqual(vw.load_nvd_cache(path), {})
+
+    def test_load_nvd_cache_drops_invalid_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "nvd_cache.json"
+            path.write_text(json.dumps({
+                "CVE-2021-3156": {"score": 7.8, "severity": "HIGH"},
+                "CVE-2024-0001": {"score": 7.8, "severity": "<script>alert(1)</script>"},
+                "CVE-2024-0002": {"score": "not-a-number", "severity": "HIGH"},
+                "CVE-2024-0003": {"score": 99.0, "severity": "HIGH"},
+                "CVE-2024-0004": "not-a-dict",
+            }))
+            cache = vw.load_nvd_cache(path)
+            self.assertEqual(list(cache), ["CVE-2021-3156"])  # only the valid entry survives
+
+    def test_cvss_display_escapes_severity(self):
+        cache = {"CVE-2024-0001": {"score": 7.8, "severity": "<script>HIGH"}}
+        self.assertEqual(vw.cvss_display(cache, "CVE-2024-0001"), "7.8 (&lt;script&gt;HIGH)")
+
+
 class WebhookTests(unittest.TestCase):
     def test_allowed(self):
         for url in ["http://127.0.0.1/hook", "http://127.0.0.1:5678/webhook/kev",

@@ -19,6 +19,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 import defusedxml
 import defusedxml.ElementTree as SafeET
@@ -28,12 +29,15 @@ BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
 ALIASES_FILE = BASE_DIR / "aliases.json"
 STATE_FILE = BASE_DIR / "state.json"
+NVD_CACHE_FILE = BASE_DIR / "nvd_cache.json"
 DEFAULT_DOCKER_IMAGES_FILE = Path("/var/lib/vuln-watcher/docker-images.txt")
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 EPSS_URL = "https://api.first.org/data/v1/epss"
 TELEGRAM_API = "https://api.telegram.org"
 OVAL_URL = "https://security-metadata.canonical.com/oval/com.ubuntu.{}.cve.oval.xml.bz2"
+USN_URL = "https://ubuntu.com/security/notices.json"
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 OS_RELEASE = Path("/etc/os-release")
 HTTP_TIMEOUT = (10, 30)  # connect, read seconds
 MAX_FEED_BYTES = 50 * 1024 * 1024
@@ -42,8 +46,15 @@ TELEGRAM_LIMIT = 4096
 EPSS_BATCH = 50
 STALE_SECONDS = 2 * 86400
 APT_STAMPS = [Path("/var/lib/apt/periodic/update-success-stamp"), Path("/var/lib/apt/lists/partial")]
+USN_PAGE_LIMIT = 20  # API-enforced maximum
+USN_SCAN_PAGES = 15  # cap on newest-notices pages scanned per run when matching by package name
+NVD_CVES_PER_USN_CAP = 8  # some kernel USNs list dozens of CVEs; bound NVD lookups per package
+NVD_RATE_DELAY = 6.0  # seconds between requests without an API key (NVD: 5 req / 30s)
+NVD_RATE_DELAY_KEYED = 0.6  # with NVD_API_KEY (NVD: 50 req / 30s)
+USN_RATE_DELAY = 0.5  # courtesy pacing between back-to-back ubuntu.com requests
 
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+USN_RE = re.compile(r"^[A-Z]{2,4}-\d{1,6}-\d{1,3}$")
 CODENAME_RE = re.compile(r"^[a-z]{3,20}$")
 DEB_VERSION_RE = re.compile(r"^(?:\d+:)?[0-9][A-Za-z0-9.+~:-]*$")
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
@@ -100,14 +111,15 @@ class FeedError(Exception):
     pass
 
 
-def fetch_bytes(url, session=None):
+def fetch_bytes(url, session=None, headers=None):
     """GET an https URL with certificate verification and no redirects (so a redirect can
     never downgrade to plain http). Returns the body, raising FeedError with a short reason."""
     if not url.startswith("https://"):
         raise FeedError("refusing non-HTTPS URL")
     get = (session or requests).get
+    req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
     try:
-        resp = get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT}, stream=True,
+        resp = get(url, timeout=HTTP_TIMEOUT, headers=req_headers, stream=True,
                    verify=True, allow_redirects=False)
         if resp.is_redirect:
             raise FeedError(f"unexpected redirect (HTTP {resp.status_code})")
@@ -124,9 +136,9 @@ def fetch_bytes(url, session=None):
     return body
 
 
-def fetch_json(url, session=None):
+def fetch_json(url, session=None, headers=None):
     """GET an https URL and return parsed JSON, raising FeedError with a short reason."""
-    body = fetch_bytes(url, session)
+    body = fetch_bytes(url, session, headers)
     try:
         return json.loads(body)
     except ValueError:
@@ -182,6 +194,259 @@ def fetch_epss(cves, fetch=fetch_json):
         batch = cves[i:i + EPSS_BATCH]
         scores.update(parse_epss(fetch(f"{EPSS_URL}?cve={','.join(batch)}")))
     return scores
+
+
+# ---------- Ubuntu Security Notices (package/CVE mapping) ----------
+# https://ubuntu.com/security/notices.json returns {"notices": [...], "total_results": N, ...}.
+# There is no package-name filter, only "release" (codename) and "cves" (exact CVE id), with a
+# server-enforced max page size of 20. So CVEs we already know (from KEV) are looked up directly
+# ("cves="); packages (from pending apt updates, which carry no CVE id) are found by scanning the
+# newest notices for this release until all wanted package names are seen or the page cap is hit.
+
+def parse_usn_page(data, codename):
+    """Validate a notices.json page and return [{"id", "cves", "packages"}, ...] for `codename`.
+
+    `packages` is {package name: version} from this notice's release_packages[codename] only --
+    a notice's release_packages lists every release it ever applied to, not just the one we asked
+    the "release" filter for.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("notices"), list):
+        raise FeedError("unexpected USN format")
+    out = []
+    for n in data["notices"]:
+        if not isinstance(n, dict):
+            continue
+        nid = clean(n.get("id"), 20)
+        if not USN_RE.match(nid):
+            continue
+        cves = sorted({c for c in (n.get("cves_ids") or []) if isinstance(c, str) and CVE_RE.match(c)})
+        release_packages = n.get("release_packages")
+        items = release_packages.get(codename) if isinstance(release_packages, dict) else None
+        packages = {}
+        if isinstance(items, list):
+            for p in items:
+                if isinstance(p, dict) and isinstance(p.get("name"), str):
+                    name = clean(p["name"], 100)
+                    if name:
+                        packages[name] = clean(p.get("version"), 100)
+        out.append({"id": nid, "cves": cves, "packages": packages})
+    return out
+
+
+def usn_lookup_by_cve(codename, cves, fetch=fetch_json, sleep=time.sleep):
+    """Exact reverse lookup: newest USN for this release that lists each CVE.
+
+    Returns ({cve: usn_id or None}, error). `error` is the last FeedError message seen, or None;
+    lookups keep going for the remaining CVEs even after one fails.
+    """
+    result, error = {}, None
+    for i, cve in enumerate(sorted({c for c in cves if CVE_RE.match(c)})):
+        if i:
+            sleep(USN_RATE_DELAY)
+        query = urlencode({"release": codename, "cves": cve, "limit": 1, "order": "newest"})
+        try:
+            notices = parse_usn_page(fetch(f"{USN_URL}?{query}"), codename)
+        except FeedError as e:
+            result[cve] = None
+            error = error or str(e)
+            continue
+        result[cve] = notices[0]["id"] if notices else None
+    return result, error
+
+
+def usn_lookup_by_package(codename, package_names, fetch=fetch_json, max_pages=USN_SCAN_PAGES,
+                          sleep=time.sleep):
+    """Scan the newest USNs for this release for the given package names.
+
+    Returns ({package name: (usn_id, [cve, ...])}, error). Stops as soon as every package is
+    found, or after `max_pages` pages (bounding the request count for packages with no recent
+    notice at all).
+    """
+    wanted = set(package_names)
+    found, error = {}, None
+    for page in range(max_pages):
+        if not wanted:
+            break
+        if page:
+            sleep(USN_RATE_DELAY)
+        query = urlencode({"release": codename, "limit": USN_PAGE_LIMIT,
+                           "offset": page * USN_PAGE_LIMIT, "order": "newest"})
+        try:
+            notices = parse_usn_page(fetch(f"{USN_URL}?{query}"), codename)
+        except FeedError as e:
+            error = error or str(e)
+            break
+        if not notices:
+            break
+        for n in notices:
+            hit = wanted & set(n["packages"])
+            for name in hit:
+                found[name] = (n["id"], n["cves"])
+            wanted -= hit
+    return found, error
+
+
+# ---------- NVD CVSS v3.1 ----------
+
+def parse_nvd_cvss(data):
+    """Extract the primary CVSS v3.1 base score/severity from one NVD cves/2.0 response.
+    Returns (score, severity) or None if the CVE has no v3.1 score (yet)."""
+    if not isinstance(data, dict) or not isinstance(data.get("vulnerabilities"), list):
+        raise FeedError("unexpected NVD format")
+    if not data["vulnerabilities"] or not isinstance(data["vulnerabilities"][0], dict):
+        return None
+    cve = data["vulnerabilities"][0].get("cve")
+    metrics = cve.get("metrics") if isinstance(cve, dict) else None
+    v31 = metrics.get("cvssMetricV31") if isinstance(metrics, dict) else None
+    if not isinstance(v31, list) or not v31:
+        return None
+    entry = next((m for m in v31 if isinstance(m, dict) and m.get("type") == "Primary"), v31[0])
+    cvss_data = entry.get("cvssData") if isinstance(entry, dict) else None
+    if not isinstance(cvss_data, dict):
+        return None
+    try:
+        score = float(cvss_data["baseScore"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    severity = clean(cvss_data.get("baseSeverity"), 20).upper()
+    if not (0.0 <= score <= 10.0) or severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+        return None
+    return score, severity
+
+
+def fetch_nvd_cvss(cve, headers, fetch=fetch_json):
+    url = f"{NVD_URL}?{urlencode({'cveId': cve})}"
+    return parse_nvd_cvss(fetch(url, None, headers))
+
+
+def _valid_cvss_entry(rec):
+    if not isinstance(rec, dict):
+        return False
+    score, severity = rec.get("score"), rec.get("severity")
+    return (
+        isinstance(score, (int, float)) and not isinstance(score, bool)
+        and 0.0 <= score <= 10.0
+        and severity in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
+    )
+
+
+def load_nvd_cache(path=NVD_CACHE_FILE):
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+            return {cve: rec for cve, rec in data.items() if _valid_cvss_entry(rec)}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_nvd_cache(cache, path=NVD_CACHE_FILE):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cache, indent=1, sort_keys=True))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def enrich_cvss(cves, cache, api_key, fetch=fetch_json, sleep=time.sleep):
+    """Fetch and cache CVSS v3.1 scores for CVEs not already in `cache`.
+
+    One request per missing CVE, paced to stay under NVD's rate limit. A CVE that NVD has no
+    v3.1 score for yet is left out of the cache (so it is retried, and shows "CVSS pending")
+    rather than cached as permanently absent. Returns (cache_changed, error).
+    """
+    missing = sorted({c for c in cves if CVE_RE.match(c) and c not in cache})
+    headers = {"apiKey": api_key} if api_key else None
+    delay = NVD_RATE_DELAY_KEYED if api_key else NVD_RATE_DELAY
+    changed, error = False, None
+    for i, cve in enumerate(missing):
+        if i:
+            sleep(delay)
+        try:
+            result = fetch_nvd_cvss(cve, headers, fetch)
+        except FeedError as e:
+            error = error or str(e)
+            continue
+        if result:
+            score, severity = result
+            cache[cve] = {"score": score, "severity": severity}
+            changed = True
+    return changed, error
+
+
+def pick_cve(cves, cvss_cache):
+    """Pick one CVE from a USN's list to show: the highest already-scored CVSS, else the
+    lowest CVE id (deterministic, and typically the oldest/most-established of the batch)."""
+    if not cves:
+        return None
+    scored = [(cvss_cache[c]["score"], c) for c in cves if c in cvss_cache]
+    if scored:
+        return max(scored)[1]
+    return min(cves)
+
+
+def enrich_severity(new_kev, new_updates, codename, cvss_cache, api_key,
+                    usn_fetch=fetch_json, nvd_fetch=fetch_json, sleep=time.sleep):
+    """Populate m["usn"] for KEV matches and u["usn"]/u["severity_cve"] for updates, and fill
+    `cvss_cache` with CVSS v3.1 scores for every CVE that will be displayed.
+
+    KEV matches and updates already linked to a KEV CVE (u["kev_cves"]) already know their CVE,
+    so get an exact reverse USN lookup. Updates with no KEV link have no CVE at all yet, so their
+    package name is scanned for in the newest USNs; a USN may then list several CVEs, so we query
+    NVD for a capped set of them and pick the highest-scoring one to display.
+
+    Returns a list of error strings; failures degrade to "no CVE mapped" / "CVSS pending" rather
+    than aborting the run.
+    """
+    errors = []
+    if not codename:
+        errors.append("Ubuntu USN lookup skipped: could not read Ubuntu release")
+        return errors
+
+    reverse_cves = {m["cve"] for m in new_kev}
+    reverse_cves |= {u["kev_cves"][0] for u in new_updates if u["kev_cves"]}
+    usn_by_cve = {}
+    if reverse_cves:
+        usn_by_cve, err = usn_lookup_by_cve(codename, reverse_cves, usn_fetch, sleep)
+        if err:
+            errors.append(f"Ubuntu USN lookup (by CVE) unavailable: {err}")
+
+    for m in new_kev:
+        m["usn"] = usn_by_cve.get(m["cve"])
+
+    pkg_names = {u["name"] for u in new_updates if not u["kev_cves"]}
+    usn_by_pkg = {}
+    if pkg_names:
+        usn_by_pkg, err = usn_lookup_by_package(codename, pkg_names, usn_fetch, sleep=sleep)
+        if err:
+            errors.append(f"Ubuntu USN lookup (by package) unavailable: {err}")
+
+    candidate_cves = set(reverse_cves)
+    for u in new_updates:
+        if u["kev_cves"]:
+            u["usn"] = usn_by_cve.get(u["kev_cves"][0])
+            u["severity_cve"] = u["kev_cves"][0]
+        elif u["name"] in usn_by_pkg:
+            usn_id, cves = usn_by_pkg[u["name"]]
+            capped = cves[:NVD_CVES_PER_USN_CAP]
+            u["usn"] = usn_id
+            u["_cve_candidates"] = capped
+            candidate_cves |= set(capped)
+        else:
+            u["usn"] = None
+            u["severity_cve"] = None
+
+    if candidate_cves:
+        changed, err = enrich_cvss(candidate_cves, cvss_cache, api_key, nvd_fetch, sleep)
+        if err:
+            errors.append(f"NVD CVSS lookup unavailable: {err}")
+        if changed:
+            save_nvd_cache(cvss_cache)
+
+    for u in new_updates:
+        if "_cve_candidates" in u:
+            u["severity_cve"] = pick_cve(u.pop("_cve_candidates"), cvss_cache)
+
+    return errors
 
 
 # ---------- inventory ----------
@@ -764,12 +1029,23 @@ def item_epss(item, epss):
     return max(scores) if scores else None
 
 
-def sort_items(items, epss):
-    """KEV-linked items first, then highest EPSS, then name. Works for KEV items and updates."""
+def best_cvss(item, cvss_cache):
+    """Highest known CVSS v3.1 base score for an item's displayed CVE, or None."""
+    cve = item.get("cve") or item.get("severity_cve")
+    return cvss_cache.get(cve, {}).get("score") if cve else None
+
+
+def sort_items(items, epss, cvss_cache=None):
+    """KEV-linked items first, then highest CVSS, then highest EPSS, then name.
+    Works for KEV items and updates."""
+    cvss_cache = cvss_cache or {}
+
     def key(item):
         is_kev = "cve" in item or bool(item.get("kev_cves"))
+        cvss = best_cvss(item, cvss_cache)
         score = item_epss(item, epss)
-        return (not is_kev, -(score if score is not None else -1.0), item.get("cve", item.get("name")))
+        return (not is_kev, -(cvss if cvss is not None else -1.0),
+                -(score if score is not None else -1.0), item.get("cve", item.get("name")))
     return sorted(items, key=key)
 
 
@@ -791,14 +1067,34 @@ def primary_package(pkgs, kernel_release=None):
     return pkgs[0]
 
 
-def format_epss(score):
+def format_epss_pct(score):
     if score is None:
-        return "EPSS n/a"
+        return "n/a"
     pct = score * 100
-    return "EPSS <0.1%" if pct < 0.1 else f"EPSS {pct:.1f}%"
+    return "<0.1%" if pct < 0.1 else f"{pct:.1f}%"
 
 
-def format_kev_item(m, epss, pending, kernel_release=None):
+def format_epss(score):
+    return f"EPSS {format_epss_pct(score)}"
+
+
+def cvss_display(cvss_cache, cve):
+    rec = cvss_cache.get(cve) if cve else None
+    return f"{rec['score']:.1f} ({esc(rec['severity'], 20)})" if rec else "CVSS pending"
+
+
+def format_severity_line(usn, cve, cvss_cache, epss, is_kev):
+    """'USN | CVE | CVSS score (severity) | EPSS pct | KEV yes/no', or 'no CVE mapped'
+    when no CVE at all could be found for this item. A KEV match always has its CVE, even
+    when no matching USN has been published yet, so that case still shows CVE/CVSS/EPSS/KEV
+    rather than collapsing to 'no CVE mapped'."""
+    if not cve:
+        return "no CVE mapped"
+    return (f"{esc(usn, 20) if usn else 'no USN'} | {esc(cve, 30)} | {cvss_display(cvss_cache, cve)} | "
+            f"{format_epss_pct(epss.get(cve))} | KEV: {'yes' if is_kev else 'no'}")
+
+
+def format_kev_item(m, epss, pending, kernel_release=None, cvss_cache=None):
     pkgs = m["packages"]
     first = primary_package(pkgs, kernel_release)
     pkg_txt = f"{esc(first['name'])} {esc(first['version'], 60)}"
@@ -818,16 +1114,21 @@ def format_kev_item(m, epss, pending, kernel_release=None):
         details.append("ransomware")
     if any(p["name"] in pending for p in pkgs):
         details.append("⬆ update pending")
+    sev_line = format_severity_line(m.get("usn"), m["cve"], cvss_cache or {}, epss, True)
     return (f"• <b>{esc(m['cve'])}</b> {esc(display_product(m['vendor'], m['product']), 120)}\n"
-            f"  {pkg_txt}\n  {' · '.join(details)}")
+            f"  {pkg_txt}\n  {' · '.join(details)}\n  {sev_line}")
 
 
-def format_update_item(u, epss):
+def format_update_item(u, epss, cvss_cache=None):
     line = f"• <b>{esc(u['name'])}</b> {esc(u['installed'], 60)} → {esc(u['candidate'], 60)}"
     if u["kev_cves"]:
         cves = ", ".join(esc(c) for c in u["kev_cves"][:3])
         more = f" +{len(u['kev_cves']) - 3}" if len(u["kev_cves"]) > 3 else ""
         line += f"\n  KEV {cves}{more} · {format_epss(item_epss(u, epss))}"
+    severity_cve = u.get("severity_cve")
+    is_kev_cve = bool(severity_cve) and severity_cve in u.get("kev_cves", [])
+    sev_line = format_severity_line(u.get("usn"), severity_cve, cvss_cache or {}, epss, is_kev_cve)
+    line += f"\n  {sev_line}"
     return line
 
 
@@ -843,13 +1144,13 @@ def fit(render, sections, limit=TELEGRAM_LIMIT):
 
 
 def build_message(new_kev, new_updates, total_updates, errors, notes, today, epss,
-                  kernel_release=None):
+                  kernel_release=None, cvss_cache=None):
     """Return the message text, or None if there is nothing new and no errors."""
     if not new_kev and not new_updates and not errors:
         return None
     pending = {u["name"] for u in new_updates}
-    kev_lines = [format_kev_item(m, epss, pending, kernel_release) for m in new_kev]
-    upd_lines = [format_update_item(u, epss) for u in new_updates]
+    kev_lines = [format_kev_item(m, epss, pending, kernel_release, cvss_cache) for m in new_kev]
+    upd_lines = [format_update_item(u, epss, cvss_cache) for u in new_updates]
 
     def render(shown):
         out = [f"<b>vuln-watcher {esc(today)}</b>"]
@@ -1037,16 +1338,22 @@ def main(argv=None):
     new_kev = filter_new(matches, state)
     new_updates = filter_new_updates(updates, state)
 
+    # Severity scoring: USN (package/CVE mapping) + NVD CVSS v3.1, cached locally
+    cvss_cache = load_nvd_cache()
+    errors += enrich_severity(new_kev, new_updates, ubuntu_codename(), cvss_cache,
+                              env.get("NVD_API_KEY", ""))
+
     # EPSS for every CVE we will show
-    cves = {m["cve"] for m in new_kev} | {c for u in new_updates for c in u["kev_cves"]}
+    cves = ({m["cve"] for m in new_kev} | {c for u in new_updates for c in u["kev_cves"]}
+           | {u["severity_cve"] for u in new_updates if u.get("severity_cve")})
     epss = {}
     if cves:
         try:
             epss = fetch_epss(cves)
         except FeedError as e:
             errors.append(f"EPSS unavailable: {e}")
-    new_kev = sort_items(new_kev, epss)
-    new_updates = sort_items(new_updates, epss)
+    new_kev = sort_items(new_kev, epss, cvss_cache)
+    new_updates = sort_items(new_updates, epss, cvss_cache)
 
     log(f"note: {len(inventory)} installed items ({len(images)} docker), {len(entries)} KEV entries, "
         f"{len(matches)} KEV matches ({len(new_kev)} new), "
@@ -1064,7 +1371,7 @@ def main(argv=None):
                 errors.append(str(e))
 
     text = build_message(new_kev, new_updates, len(updates), errors, notes, today, epss,
-                         os.uname().release)
+                         os.uname().release, cvss_cache)
     if text is None:
         log("nothing new; no message sent")
         return 0
