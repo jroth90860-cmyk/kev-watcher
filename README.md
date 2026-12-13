@@ -120,7 +120,7 @@ If `FORWARD_WEBHOOK_URL` is set in `.env`, new KEV matches (only KEV matches, no
 POSTed as JSON before the Telegram message is sent:
 
 ```json
-{"source": "vuln-watcher", "host": "srv1692705", "date": "2026-10-23",
+{"source": "vuln-watcher", "host": "my-server", "date": "2026-10-23",
  "kev_matches": [{"cve": "CVE-…", "vendor": "…", "product": "…", "vulnerability_name": "…",
    "date_added": "…", "due_date": "…", "known_ransomware": "…", "epss": 0.94,
    "packages": [{"name": "sudo", "version": "…", "source": "dpkg",
